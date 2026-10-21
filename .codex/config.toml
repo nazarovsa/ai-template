@@ -1,0 +1,23 @@
+# Project rules live in AGENTS.md. Claude imports them through CLAUDE.md.
+[mcp_servers.serena]
+command = "uvx"
+args = ["--from", "git+https://github.com/oraios/serena", "serena", "start-mcp-server", "--context", "codex", "--project", "."]
+
+[mcp_servers.codebase-memory-mcp]
+command = "codebase-memory-mcp"
+
+[agents.doc-keeper]
+description = "Creates and maintains the knowledge base and documentation. Owns Serena memories (.serena/memories/patterns/*), the \"Project knowledge\" read_memory table in AGENTS.md, ai-flow/docs/specs/ (project overview + per-feature target/as-built), and keeps the README docs in sync with the code. Use proactively after code/behavior changes, when a reusable pattern appears, and when docs drift. Does NOT create tasks and does NOT write application code."
+config_file = "agents/doc-keeper.toml"
+
+[agents.prd-author]
+description = "Interviews the user to turn a raw idea for a NEW project into a structured PRD (Product Requirements Document) at ai-flow/docs/specs/PRD.md \u2014 vision, users, user scenarios, functional scope, non-functional constraints, architecture direction, data, integrations, risks. Use at project kickoff / greenfield, before specs or tasks exist. Does NOT write specs, tasks, or application code."
+config_file = "agents/prd-author.toml"
+
+[agents.task-author]
+description = "Forms new executable tasks, grouped by feature. Takes a requirement or a spec reference and decomposes it into a feature folder under ai-flow/docs/tasks/ with a DesignReview README and one file per task. Use proactively when the user asks to \"create a task\", \"write up a task/fix\", or \"decompose a feature\". Does NOT implement code and does NOT edit specs or memories."
+config_file = "agents/task-author.toml"
+
+[agents.task-runner]
+description = "Drives ai-flow/run_tasks.py for a feature, milestone, or next task. Does not author tasks, specs, or code; it launches the runner and reports results."
+config_file = "agents/task-runner.toml"

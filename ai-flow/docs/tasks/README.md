@@ -1,113 +1,119 @@
-# Задачи (по фичам)
+# Tasks (grouped by feature)
 
-Задачи группируются по доработкам (фича или фикс — не важно). Одна папка = одна доработка:
+Tasks are grouped per improvement (feature or fix — same thing here). One folder = one improvement:
 
 ```
 ai-flow/docs/tasks/
-├── MILESTONES.md                       # ключевые этапы реализации (план над фичами)
-├── YYYYMMddHHmm_FEATURE_NAME/          # FEATURE_NAME — kebab-case название доработки
-│   ├── README.md                       # DesignReview доработки (шаблон ниже)
-│   ├── YYYYMMddHHmm_TASK_SUMMARY.md     # задача; TASK_SUMMARY — ≤5 англ. слов через "-"
-│   ├── NOTES.md                         # заметки фичи: каждая задача дописывает, что построила
-│   └── done/                            # сюда run_tasks.py ПЕРЕМЕЩАЕТ выполненные задачи
-└── done/                               # глобальный каталог: сюда run_tasks.py ПЕРЕМЕЩАЕТ
-    └── YYYYMMddHHmm_FEATURE_NAME/       # ПОЛНОСТЬЮ выполненные фичи (все задачи в done/)
+├── MILESTONES.md                       # roadmap above the features — only for multi-feature initiatives
+├── YYYYMMddHHmm_FEATURE_NAME/          # FEATURE_NAME — kebab-case name of the improvement
+│   ├── README.md                       # DesignReview of the improvement (template below)
+│   ├── YYYYMMddHHmm_TASK_SUMMARY.md    # one task per file; TASK_SUMMARY — ≤5 English words, kebab-case
+│   ├── NOTES.md                        # feature notes — executing agents append (do not pre-create)
+│   ├── reports/                        # measured ASCII time chart for each completed task
+│   └── done/                           # completed task files are MOVED here
+└── done/                               # archive of FULLY completed features
+    └── YYYYMMddHHmm_FEATURE_NAME/
 ```
 
-- `done/` в корне `tasks/` — архив завершённых доработок, а не папка фичи: как только все задачи
-  доработки уехали в её `done/` и проход проверки фичи зелёный (см. «Единица работы» ниже),
-  `run_tasks.py` ПЕРЕМЕЩАЕТ всю папку доработки в `tasks/done/`.
-  Дискавери задач эту папку игнорирует; зависимости на задачи из архивных фич по-прежнему видны.
+- `YYYYMMddHHmm` — timestamp. Get it with `date +%Y%m%d%H%M` (Git Bash) or
+  `Get-Date -Format yyyyMMddHHmm` (PowerShell).
+- Execution order = filename order (timestamp prefix ⇒ chronological); `Depends on:` refines it.
+- `README.md` and `NOTES.md` inside a feature folder are **not** tasks — the former is the
+  DesignReview, the latter is the feature notes (below).
+- Task title = the first `#` heading in the file.
+- `done/` at the root of `tasks/` is the **archive**, not a feature: once all of a feature's tasks have
+  moved into its own `done/` (and, under `unit_of_work: feature`, the verification pass is green), the
+  whole feature folder moves into `tasks/done/<feature>/`. Task discovery ignores the archive, but
+  dependencies on archived tasks are still resolved. Never name a feature `done`.
+- **A feature with deferred tasks is NOT archived.** A task parked in a subfolder other than `done/`
+  (e.g. `after-prod/202609012227_config-cleanup.md`) is hidden from the runner on purpose — task
+  discovery globs only the feature's top level — but it is still unfinished work. Both the sweep and
+  the hook skip such a feature, so it stays visible in the root of `tasks/` until that task is done.
+  Its passed verification is pinned by `Verified tasks:` in `ai-flow/docs/reports/<feature>-verification.md`:
+  the runner does not re-verify the feature until its `done/` set changes (a deferred task finished by
+  hand triggers one more pass, then the archive).
+- **Archiving is a command, not a chore:** `python ai-flow/run_tasks.py --archive-completed` sweeps
+  every fully finished (and, under `unit_of_work: feature`, verified) feature into the archive and
+  exits (no agent is started). The orchestrator does it automatically per feature; after an
+  *interactive* run it is on the executor, so run the sweep at the end of a task. The `SessionStart`
+  hook `ai-flow/hooks/check_task_archive.py` reports features that are finished but still sitting in
+  the root (config: `ai-flow/hooks/hooks.config.json` → `task_archive`).
+- `MILESTONES.md` — key milestones of a **multi-feature initiative**: goal, coverage, member features,
+  exit criteria, status, and the checkpoint task that closes each one. Planning lives here rather than
+  in a feature folder, because a completed feature folder ends up in the archive. Format and rules:
+  `../prompts/PROMT_TASKS.md` §11. A one-off feature or fix does not need this file.
+- Author improvements with the `/new-task` skill (`task-author` subagent) or
+  `../prompts/PROMT_TASKS.md` directly.
+- After a feature ships, its functionality is documented in `../specs/<feature>/` — `README.md`
+  (target) and `IMPLEMENTED.md` (as-built), written by the manual doc sync (`/sync-docs`) over the
+  commits after `../DOCS_SYNCED_AT`. The task flow writes only the code-bound docs: changelog,
+  `patterns/domain-rules`, bot command READMEs.
+- The feature `README.md` here remains the original **planning DesignReview**, including when its
+  folder moves to `done/`, and is never edited. The separate **factual service Design Review** lives
+  in each service's own `README.md` next to its code; the doc sync updates only the parts whose facts
+  changed. Its required contents are in `../prompts/PROMT_AGENT.md`, the sync in `PROMT_SERENA.md`.
 
-- `MILESTONES.md` — ключевые этапы реализации PRD: цель этапа, покрытые требования/спеки, входящие
-  фичи, критерии завершения, статус и контрольная задача. Планирование живёт здесь, а не в папках
-  фич: папка выполненной фичи уезжает в архив, а план должен остаться. Формат и правила —
-  `../prompts/PROMT_TASKS.md` §11.
-- `YYYYMMddHHmm` — таймстамп (получить: `date +%Y%m%d%H%M`).
-- Задачи выполняются в порядке имён (таймстамп → хронология); строка `Depends on:` уточняет порядок.
-- `README.md` и `NOTES.md` внутри папки фичи задачами НЕ считаются. `NOTES.md` заранее не создают —
-  его ведут агенты-исполнители.
-- Создавать доработки: скилл `/new-task` (субагент `task-author`) или `../prompts/PROMT_TASKS.md`.
-- После выполнения доработки её функциональность документируется в `../specs/<feature>/`
-  (`README.md` — целевой, `IMPLEMENTED.md` — как реализовано) — автоматически, проходом проверки фичи.
+## Execution
 
-## Ключевые этапы и контрольная сверка
+Two modes, both driven by `../prompts/PROMT_AGENT.md`:
 
-PRD не режется в задачи целиком за один раз. Сначала он делится на **ключевые этапы** — срезы,
-каждый из которых даёт проверяемую возможность («фундамент бэкенда запускается и покрыт тестами»,
-«организатор публикует папку, и она видна в публичном каталоге»), — и этапы записываются в
-`MILESTONES.md`.
+**Interactive (default)** — you point Claude at a single task file.
 
-Последняя задача последней фичи каждого этапа — **контрольная задача** сверки
-(`<таймстамп>_revalidate-prd-and-plan-next.md`). Она не меняет продуктовый код и обязана:
+- The executor commits, following the TDD commit order in `AGENTS.md` (red tests first, then the
+  implementation, then docs). No `<promise>COMPLETE</promise>` marker. Build AND tests are green
+  before the task is done, exactly like a single-task orchestrated run.
+- The executor moves the task file into the feature's `done/` subfolder after the final commit, then
+  runs `python ai-flow/run_tasks.py --archive-completed` to sweep the feature into `tasks/done/` once
+  it was the last task.
 
-1. сверить PRD с фактической реализацией по затронутым разделам;
-2. сверить спеки (`../specs/NN-*.md`) — таблицы, сигнатуры, лимиты, коды ошибок, схему;
-3. исправить разошедшееся в том же изменении, закрыть отвеченные открытые вопросы и завести новые;
-4. зафиксировать as-built в `../specs/<feature>/IMPLEMENTED.md`, обновить памяти и changelog;
-5. обновить `MILESTONES.md`: этап — `done`, следующий этап — уточнить состав фич;
-6. нарезать задачи следующего этапа уже по исправленным PRD и спекам.
-
-Смысл: нарезка задач читает текст спек. Если после этапа спеки описывают несуществующий контур или
-другую версию платформы, ошибку унаследует каждая следующая задача, и агент-исполнитель реализует её
-буквально. Одна контрольная задача на этап дешевле переделки десятка.
-
-## Запуск
+**Orchestrated** — `ai-flow/run_tasks.py` runs pending tasks unattended (config: `ai-flow/agents.yml`).
 
 ```bash
-python ai-flow/run_tasks.py                    # все доработки
-python ai-flow/run_tasks.py --feature user-login   # только совпадающие папки фич
-python ai-flow/run_tasks.py --task add-login       # только задачи по имени
-python ai-flow/run_tasks.py --max-parallel 4       # явные parallel batch до 4 воркеров (0/1 — выкл.)
-python ai-flow/run_tasks.py --dry-run
+python ai-flow/run_tasks.py                             # every pending task
+python ai-flow/run_tasks.py --feature manual-traffic    # only matching feature folders
+python ai-flow/run_tasks.py --milestone M4              # linked features, one final verification
+python ai-flow/run_tasks.py --task manual-source-job    # a single task, then stop
+python ai-flow/run_tasks.py --max-parallel 4            # explicit parallel batches, up to 4 workers
+python ai-flow/run_tasks.py --dry-run                   # show the plan, execute nothing
 ```
 
-## Параллельные задачи (явные batch-и)
+- The agent does NOT commit; the orchestrator commits each finished task. The agent signals success
+  with `<promise>COMPLETE</promise>` — printed only when its gate is green.
+- **Unit of work** (`unit_of_work: feature` by default): each task writes tests, runs
+  `python ai-flow/scoped_build.py` on changed projects/modules and appends feature notes, without
+  running the suite or writing docs. `--feature` runs full build/tests once at the end; a green
+  pass then writes the code-bound docs and archives it. `--milestone Mx` executes its linked features
+  in order and runs the full gate and code-bound docs once after all member tasks. `Manual gates:` pause before production work;
+  `--allow-manual-gate <folder>` resumes one exact feature after separate authorization. The gate starts one isolated
+  PostgreSQL/MariaDB/RabbitMQ stack and removes it afterward. Production exit criteria still need
+  separate evidence. A `--task` run tests its task and writes its code-bound docs. The runner writes measured time
+  charts in `reports/<task>.md`; unmarked agent time stays unclassified.
+- The runner commits with `git add -A`, so it refuses to start on a dirty tree unless you pass
+  `--allow-dirty`. Commit or stash your own work first.
+- Drive it through the `/run-tasks` skill (`task-runner` subagent) rather than by hand when you want
+  scope resolution and a report.
+- In CI: `.github/workflows/ai-flow-tasks.yml` runs the same orchestrator on manual dispatch and opens
+  a PR against `main`.
 
-По умолчанию задачи идут последовательно. Независимые задачи **одной** фичи можно объявить
-параллельными строкой `Parallel with:` — взаимно и полностью: для группы `{A, B, C}` в A пишут
-`B, C`, в B — `A, C`, в C — `A, B`. Оркестратор запускает группу одним атомарным batch-ем, только
-когда все её участники готовы (`Depends on:` остаётся жёстким гейтом):
+### Parallel batches
 
-1. каждый воркер работает в отдельном detached git worktree от общего коммита и **не трогает общие
-   доки** — файл правил, журнал, спеки, памяти, Markdown задач (включая `NOTES.md`); свою запись для
-   заметок фичи он печатает в итоговом отчёте;
-2. успешные коммиты воркеров переносятся cherry-pick-ом в порядке имён задач в интеграционный
-   worktree, где один проход интеграции сводит их, пишет записи в `NOTES.md` и собирает решение (при
-   `unit_of_work: task` — ещё тесты и доки);
-3. только после этого основная ветка перематывается fast-forward. Любой сбой (воркер упал, тронул
-   общий файл, коммиты конфликтуют) оставляет основное дерево нетронутым; готовый, но не влитый batch
-   сохраняется в ветке `ai-flow/recover-<задача>`.
+Ready tasks of ONE feature that mutually declare each other in `Parallel with:` run as one atomic
+batch: each worker gets its own detached git worktree from the same base commit, does not touch the
+shared docs (`AGENTS.md`, the changelog, `ai-flow/docs/specs/`, `.serena/memories/`, and the task
+Markdown incl. `NOTES.md`), and the successful workers' commits are cherry-picked in task-filename
+order into an integration worktree; one integration pass reconciles them and writes the shared docs,
+then the main branch is fast-forwarded atomically. A failed batch leaves the main worktree untouched —
+a finished-but-unmerged batch survives as branch `ai-flow/recover-<task>`.
 
-Требования: git с `auto_commit`, чистое рабочее дерево; группа целиком помещается в
-`parallel.max_workers` (по умолчанию 2) и не дробится. Односторонняя, межфичевая или частично готовая
-группа — ошибка, прогон останавливается. `--task` всегда последователен. Когда независимость
-сомнительна (общие файлы, миграции, конфиг, контракт «производитель → потребитель»), параллельность
-не объявляют — связь выражают через `Depends on:`. Правила нарезки — `../prompts/PROMT_TASKS.md` §3, §10.
+Requires a clean git worktree and `git.auto_commit: true`; declare `Parallel with:` only after
+checking write-set safety (`../prompts/PROMT_TASKS.md` §3). Configure the batch size cap in
+`ai-flow/agents.yml` → `parallel.max_workers` (default 2) or override per run with `--max-parallel`
+(`0`/`1` disables parallel execution); `--task` runs are always sequential.
 
-## Единица работы: тесты и документация — то, что запросили
 
-Гейт «тесты зелёные» и документация привязаны к той единице работы, которую запросили
-(`unit_of_work` в `../../agents.yml`, по умолчанию `feature`):
+## Feature `README.md` template (DesignReview)
 
-- **Запрошена фича** (запуск без `--task`, или «реализуй фичу X» в сессии). Каждая задача пишет свои
-  тесты по TDD (из `## Test Cases`) и обязана оставить решение **компилирующимся**, но тесты не
-  запускает. Из документации задача ведёт только `NOTES.md` фичи: что построено, файлы, API для
-  следующих задач, решения, паттерны и доменные правила, конфликты. Следующие задачи получают эти
-  заметки в промпте и не исследуют код заново. После последней задачи оркестратор сам запускает
-  **проход проверки фичи** (`../prompts/PROMT_VERIFY.md`): сборка, весь набор тестов, исправления до
-  зелёного, затем один раз по заметкам — журнал, спека, `IMPLEMENTED.md`, индекс спек, памяти. Только
-  зелёный проход переносит фичу в `tasks/done/` отдельным коммитом. Упавший проход оставляет фичу
-  активной (все задачи в её `done/`), и следующий запуск по фиче повторяет проверку.
-- **Запрошена одна задача** (`--task`). Задача сама прогоняет тесты и обновляет документацию. Если она
-  закрыла фичу, после неё всё равно идёт проход проверки фичи.
-
-Отдельные задачи «прогнать тесты» или «обновить доки» в конце фичи не создавайте — это делает проход
-проверки.
-
-## Шаблон `README.md` доработки (DesignReview)
-
-Беглый обзор доработки: суть, ценность, архитектура.
+A quick-glance overview of the improvement: essence, value, architecture.
 
 ```markdown
 # <Feature Name>
@@ -117,84 +123,78 @@ python ai-flow/run_tasks.py --dry-run
 - Status: planned | in-progress | done
 
 ## Summary
-<глобальная суть: что и зачем, 2–4 предложения>
+<the global point: what and why, 2–4 sentences>
 
 ## Value
-<ценность: пользовательская / бизнес / системная>
+<user / business / system value>
 
 ## Architecture
-<затрагиваемые компоненты, подход, поток данных, ключевые решения>
+<affected components, approach, data flow, key decisions>
 
 ## Scope
-- In scope: <что входит>
-- Out of scope: <что не входит>
+- In scope: <what is included>
+- Out of scope: <what is not>
 
 ## Tasks
-- [ ] YYYYMMddHHmm_task-summary — <одна строка>
+- [ ] YYYYMMddHHmm_task-summary — <one line>
 
 ## Acceptance
-<как поймём, что доработка готова; обязательно: после КАЖДОЙ задачи решение собирается/компилируется,
-после всей фичи — собирается и весь набор тестов проходит (проверяет проход проверки фичи)>
+<how we know the improvement is done — MUST include: after every task `dotnet build DevDadBot.sln` is
+ green, and after the whole feature `dotnet test DevDadBot.sln --no-build` is green too (checked by
+ the feature verification pass under `unit_of_work: feature`, or by each task itself otherwise);
+ for service changes, the services whose Design Review the doc sync must refresh are named>
 ```
 
-Каждая задача — законченный срез: сама по себе собирается, и тесты прошли бы после неё (даже если в
-прогоне фичи их запустит только проход проверки). Если задача меняет тип,
-сигнатуру, интерфейс, enum, DTO или контракт — та же задача правит всех его потребителей (никаких
-«поменяли тип в одной задаче, чиним использования в другой» — промежуточный коммит не скомпилируется).
-Порядок задач не должен вести через несобирающееся состояние; собранная фича билдится целиком.
-
-## Шаблон файла задачи
-
-Структурные заголовки (`# <Title>`, `## Changes`, `Depends on:`) обязательны — по ним работает парсер
-(первый `#`-заголовок = название; `Depends on:` / `Зависит от:` = зависимости; `Parallel with:` /
-`Параллельно с:` = параллельные пиры; ссылка на другую задачу — по её имени/подстроке или `none`).
-Все ссылки держите в самой строке `Depends on:` (длинный список можно перенести строкой с отступом,
-но не новым пунктом списка — хвост потеряется молча). Пояснения в скобках, бэктики, суффикс `.md` и
-текст после тире парсер игнорирует; ссылка обязана содержать `_` или `-`.
+## Task file template
 
 ```markdown
 # <Task title>
 
 ## Overview
-<что и зачем>
+<what and why>
 
 ## Context
-- Templates: <шаблон §N «заголовок» — только нужные разделы>
-- Memories: <имена памятей для read_memory>
-- Specs: <файл спеки § раздел>
-- Code: <3–7 файлов/символов: образец, что расширить, где регистрировать — с причиной>
+- Memories: <patterns/<name> the task needs>
+- Specs: <spec file § section, if one exists>
+- Code: <3–7 files/symbols to follow or extend, each with why>
 
 ## Changes
-### 1. <действие>
-**File**: `path/to/file.ext`
-<сигнатуры / структуры / схемы>
+### 1. <action>
+**File**: `path/to/File.cs`
+<signatures / structures / schemas — enough to implement without guessing>
 
 ## Dependencies
-- Depends on: <имя другой задачи в этой папке | none>
-- Parallel with: <все взаимно объявленные пиры в этой папке | none>
+- Depends on: <other task file name in this folder | none>
+- Parallel with: <mutually declared peer task filenames in this folder | none>
 
 ## Test Cases
-**Test file**: `path/to/tests/<subject>_test.ext`
-**Mocks**: <каждая внешняя зависимость и что возвращает её заглушка>
+**Test file**: `tests/DevDadBot.UnitTests/<Area>/<Subject>Tests.cs`
+**Test doubles**: <every mocked dependency and what it returns — or "none (pure logic)">
 
 | # | Case | Arrange | Act | Assert |
 |---|------|---------|-----|--------|
-| 1 | <hot path> | <конкретные значения> | <вызов> | <конкретный результат> |
-| 2 | <корнер-кейс> | ... | ... | ... |
+| 1 | <hot path> | <concrete values> | <call> | <concrete expected result> |
+| 2 | <corner case> | ... | ... | ... |
+
+## Commit order (TDD)
+1. <contracts/options/docs + red tests> — commit
+2. <implementation → green> — build, commit
+3. <README/docs> — commit
 
 ## Acceptance Criteria
-1. [ ] <проверяемый критерий>
-2. [ ] Решение целиком собирается/компилируется и тесты проходят штатным тулингом проекта
-       (`read_memory("build-and-verify")`) — всегда последний критерий каждой задачи. Сборку
-       проверяет задача; тесты — сама задача при запуске `--task`, или проход проверки фичи.
+1. [ ] <verifiable criterion>
+N. [ ] `dotnet build DevDadBot.sln` is green; `dotnet test DevDadBot.sln --no-build` too, when this
+       task runs on its own (interactive, or orchestrated `--task`) rather than inside a feature run
+
+## Risks
+- <risk> — <mitigation>
 ```
 
-Секция `## Context` обязательна — это список чтения для исполнителя. Автор задач уже изучил код при
-нарезке и записывает, какие разделы шаблонов, памяти и якоря в коде нужны именно этой задаче, чтобы
-исполнитель не грузил шаблоны целиком и не искал по всему коду заново. Подробности —
-`../prompts/PROMT_TASKS.md` §6a.
+The `## Context` map is mandatory (`../prompts/PROMT_TASKS.md` §6a) — it is the executing agent's
+reading list, written down by whoever authored the task so it is not rediscovered from scratch.
 
-Секция `## Test Cases` обязательна и пишется **до** реализации. Только unit-тесты: все внешние
-зависимости (БД, HTTP, брокер, ФС, время, random) мокируются; сценарии с реальной инфраструктурой —
-это отдельная интеграционная задача. Минимум покрытия: hot-paths + корнер-кейсы (границы, пустые
-значения, невалидный ввод, ошибки моков). Подробности и правила — в `../prompts/PROMT_TASKS.md` §6.
+The `## Test Cases` section is mandatory and written **before** the implementation. What gets mocked
+follows this repo's convention, not a blanket "mock everything" rule — see `../prompts/PROMT_TASKS.md`
+§6: domain aggregates and pure calculators/derivers are tested directly with no doubles; jobs,
+use-cases and handlers get their dependencies substituted with NSubstitute. Anything needing a real
+database, CRM or network is out of scope for this section.

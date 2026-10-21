@@ -10,6 +10,14 @@
           {
             "type": "command",
             "command": "python ai-flow/hooks/check_memory_sync.py"
+          },
+          {
+            "type": "command",
+            "command": "python ai-flow/hooks/check_task_archive.py"
+          },
+          {
+            "type": "command",
+            "command": "python ai-flow/hooks/check_docs_sync.py"
           }
         ]
       }

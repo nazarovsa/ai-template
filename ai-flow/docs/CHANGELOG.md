@@ -2,7 +2,7 @@
 
 Chronological journal of completed tasks — each task run APPENDS an entry below.
 Reusable patterns are NOT recorded here: they live in Serena memory (`.serena/memories/*`)
-and are indexed in the CLAUDE.md "Project knowledge" table.
+and are indexed in the AGENTS.md "Project knowledge" table.
 
 ---
 
@@ -123,3 +123,12 @@ and are indexed in the CLAUDE.md "Project knowledge" table.
   batch из двух задач → проход интеграции пишет `NOTES.md` → задача с зависимостями через перенос,
   скобки и `.md` → проход проверки → архив фичи; worktree убраны, воркер, тронувший общий файл,
   валит batch без изменений в основной ветке.
+
+## [2026-10-21] — [flow-template-sync] Two clients and current execution flow
+
+- AGENTS.md owns rules; CLAUDE.md imports it. Four roles, five skills and three hooks match across clients.
+- Ported milestone gates, scoped builds, measured timing, verified-set archival and child-process cleanup.
+- Installer merges client settings and deploys all infrastructure; CI supports Claude and Codex credentials.
+- Manual doc sync owns specs/as-built/service reviews and other memories; code-bound docs stay in the flow.
+- Preserved PRD and backend/frontend templates; no Go template or product-specific solution/database wiring.
+---

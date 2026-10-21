@@ -4,22 +4,17 @@ default_agent: claude          # which agent to use by default
 task_timeout: 1200             # per-task timeout, seconds
 completion_marker: "<promise>COMPLETE</promise>"
 
-# Unit of work — the green-tests gate and the docs apply to the unit of work that was requested:
-#   feature → in a feature run (no --task) every task writes its tests (TDD) and must compile, and
-#             records what it built only in <feature>/NOTES.md. Tests and docs happen ONCE per
-#             feature: after its last task a verification pass (PROMT_VERIFY.md) runs the whole
-#             suite, fixes failures, then writes the changelog / spec / as-built / memories from the
-#             notes; only a green pass archives the feature. A --task run is a single-task unit and
-#             runs its own tests and docs.
-#   task    → every task builds, runs the tests and updates the docs (no verification pass).
+# Tasks compile changed code and append NOTES.md. A feature or --milestone runs full build/tests
+# and code-bound docs once at the end. Specs/as-built/other memories wait for manual /sync-docs.
+# A --task run performs its own build, tests and code-bound docs.
 unit_of_work: feature          # legacy name: test_gate
 verify_timeout: 2400           # verification pass timeout, seconds (default: 2 × task_timeout)
 
 git:
   enabled: true                # false → no commits; also auto-skipped if not a git repo
   auto_commit: true
-  message_template: "feat: task #{id} - {title}"   # truncated to <=155 chars, no tool mentions
-  verify_message_template: "test: feature #{feature} - tests green"   # the verification pass commit
+  message_template: "feat({scope}): {title}"   # truncated to <=155 chars, no tool mentions
+  verify_message_template: "test({scope}): tests green"   # the verification pass commit
 
 # Explicit parallel batches — opt-in per task: only ready tasks of ONE feature that name each other in
 # `Parallel with:` (mutually and completely) run together, each in an isolated git worktree; one
@@ -30,7 +25,7 @@ parallel:
   max_workers: 2               # the largest allowed group; override with --max-parallel (0/1 = off)
 
 context:                       # all paths are relative to REPO_ROOT (the parent of ai-flow/)
-  rules_file: CLAUDE.md                             # the project rules file embedded into prompts
+  rules_file: AGENTS.md                             # the project rules file embedded into prompts
   tasks_dir: ai-flow/docs/tasks                     # feature folders with task files + done/
   specs_dir: ai-flow/docs/specs                     # project + per-feature specs (target + as-built)
   memories_dir: .serena/memories                    # Serena memory in the repo root (raw .md)
@@ -41,22 +36,29 @@ context:                       # all paths are relative to REPO_ROOT (the parent
   changelog_entries: 3                              # last N changelog entries sent to a task (0 → none)
 
 agents:
-  # Claude Code — https://docs.claude.com/claude-code — the only agent this template ships with.
+  # Claude Code — https://docs.claude.com/claude-code — one of the two bundled executors.
   claude:
     command: "claude --model {model} --print --dangerously-skip-permissions"
     model: sonnet
-    loads_claude_md: true      # the CLI auto-loads CLAUDE.md → the orchestrator does not embed it again
+    loads_rules: true      # CLAUDE.md imports AGENTS.md; do not embed the rules twice
 
-  # Using a different agentic CLI? Do not guess its flags here — run
-  # ai-flow/docs/prompts/PROMT_TOOL.md under that tool: it verifies the CLI's real headless
-  # interface and adds the entry itself. The shape it must produce:
-  #
-  # <name>:
-  #   command: "<cli> ... {model} ..."   # prompt arrives on stdin;
-  #                                      # use the {prompt_file} placeholder instead when the CLI
-  #                                      # cannot read stdin (run_tasks.py substitutes a temp file)
-  #   model: <default model>
-  #   loads_claude_md: true              # ONLY if the CLI itself loads CLAUDE.md (verified) — then the
-  #                                      # orchestrator stops embedding it; omit it otherwise
-  #   env:                               # optional; ${VARS} are expanded from the environment
-  #     SOME_API_KEY: "${SOME_API_KEY}"
+  # Codex reads AGENTS.md automatically. API key in CI: step-scoped CODEX_API_KEY.
+  codex:
+    command: "codex exec -m {model} -c model_reasoning_effort=high --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -"
+    model: gpt-6.1-sol
+    loads_rules: true
+
+  # Optional launcher: run_feature_with_fallback.py uses these isolated Claude profiles.
+  claude-subscription:
+    command: "claude --model {model} --print --dangerously-skip-permissions"
+    model: sonnet
+    loads_rules: true
+  claude-openrouter:
+    command: "claude --model {model} --print --dangerously-skip-permissions"
+    model: sonnet
+    loads_rules: true
+
+  # Other CLIs: adapt with PROMT_TOOL.md. Commands receive stdin by default; {prompt_file}
+  # supports CLIs requiring a file. Optional verify_command overrides command at verification.
+  # loads_rules: true only when the CLI itself loads AGENTS.md (legacy: loads_claude_md).
+  # Secrets belong in the environment; never commit them.

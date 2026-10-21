@@ -32,27 +32,30 @@ Port the ai-flow CI pipeline to the following CI system.
 
 `.github/workflows/ai-flow-tasks.yml` is the source of truth for **behavior**. Read it in full before
 writing anything. Also read `ai-flow/run_tasks.py` (what it does with git, exit codes, and task files)
-and the "Запуск задач в GitHub Actions" section of `README.md` (the operator-facing contract).
+and the "Запуск задач ai-flow в GitHub Actions" section of `README.md` (the operator-facing contract).
+This repo also carries a second, unrelated workflow — `.github/workflows/auto-implement.yml`, which
+implements a single GitHub issue. Do not merge the two: they have different triggers and contracts.
 
 ## Invariants — port these exactly
 
 Each was established deliberately. If the target CI cannot express one, do NOT silently drop it:
 implement the closest equivalent and record the gap in the final report.
 
-1. **Run from the repository root.** Claude Code auto-discovers `CLAUDE.md`, `.claude/agents/`,
+1. **Run from the repository root.** Claude Code imports AGENTS.md through `CLAUDE.md` and auto-discovers its settings, `.claude/agents/`,
    `.claude/skills/` and `.claude/settings.json` from the *working directory*. A pipeline that runs
    steps from a subdirectory silently loses the project's rules and subagents.
 2. **Never pass `--bare` to the agent.** Bare mode skips exactly that auto-discovery **and** ignores
    `CLAUDE_CODE_OAUTH_TOKEN`, so it breaks both the rules and the authentication.
-3. **Authenticate with the `CLAUDE_CODE_OAUTH_TOKEN` secret** (from `claude setup-token`; requires a
-   Pro/Max/Team/Enterprise subscription). Fail fast with an actionable message when it is absent.
-   Do **not** set `ANTHROPIC_API_KEY` in the job: it outranks the OAuth token in Claude Code's
-   authentication precedence and would silently switch billing to per-token API usage.
-4. **Toolchain:** Node.js 22+ and `npm install -g @anthropic-ai/claude-code`, plus Python 3.12 and
-   `pyyaml` (the orchestrator's only dependency). Python must be on `PATH` as `python`, because
-   `.claude/settings.json` registers a SessionStart hook that invokes it.
-5. **Isolate the run on its own branch** cut from the commit being built, named after the run
-   (`ai-flow/run-<run-id>`), so a failed run never touches the review target.
+3. **Authenticate the selected executor only.** Claude uses the `CLAUDE_CODE_OAUTH_TOKEN`
+   secret; Codex uses `CODEX_API_KEY` only on the executor step. Dry runs need no provider key.
+   Do not put keys at job level or silently change the configured provider or billing profile.
+4. **Toolchain:** Node.js 22+; install both `@anthropic-ai/claude-code` and `@openai/codex`.
+   Python 3.12 with `pyyaml` runs the flow and all three SessionStart checks. Install the project's
+   actual build tools and dependencies from AGENTS.md (the backend template uses .NET 10).
+   Never assume a product solution name or require a database stack copied from another project.
+5. **Isolate the run on its own branch** cut from the commit being built, named after the feature
+   and the run (`ai-flow/<feature-slug>-<run-id>`), so a failed run never touches the review target.
+   The review target here is `main` — `develop` is not used in this repo (AGENTS.md / Branching).
 6. **The orchestrator commits, the pipeline does not.** `run_tasks.py` moves each finished task into
    the feature's `done/` folder and commits it. The pipeline only configures a git identity, pushes,
    and opens the merge/pull request. Keep the checkout clean before invoking the orchestrator and do
@@ -60,8 +63,8 @@ implement the closest equivalent and record the gap in the final report.
    temporary worktrees, and atomically fast-forward the run branch only after deterministic
    integration succeeds.
 7. **An empty task queue is a success, not a failure.** `run_tasks.py` exits 1 when it finds no tasks
-   at all, which would otherwise paint a fresh repo's first run red. Count pending work first and
-   skip the run cleanly. Pending work is the pending tasks **plus**, under `unit_of_work: feature`, the
+   at all, which would otherwise paint a fresh repo's first run red. Count pending work first and skip
+   the run cleanly. Pending work is the pending tasks **plus**, under `unit_of_work: feature`, the
    unverified features (all tasks done, verification pass not green yet) — skip those and a failed
    pass is never retried. Reuse the orchestrator's own parser rather than reimplementing the layout:
 
@@ -78,14 +81,13 @@ implement the closest equivalent and record the gap in the final report.
 8. **Preserve partial results.** If the orchestrator fails partway, still open the merge/pull request
    for the tasks that completed, warn about it in the description, and mark the run failed.
 9. **Serialize concurrent runs** on the same branch — tasks move shared files.
-10. **Manual trigger with the same parameters:** `feature`, `task`, `agent`, `model`, `max_parallel`,
-    `dry_run`, `draft_pr` — mapped onto `run_tasks.py`'s flags (`--feature`, `--task`, `--agent`,
+10. **Manual trigger with the same parameters:** `feature`, `task`, `milestone`, `agent`, `model`, `max_parallel`,
+    `dry_run`, `draft_pr` — mapped onto `run_tasks.py`'s flags (`--feature`, `--task`, `--milestone`, `--agent`,
     `--model`, `--max-parallel`, `--dry-run`). Empty means "not passed", not an empty string argument.
     `max_parallel` is a non-negative integer; `0` or `1` forces sequential execution.
-11. **Only the `claude` agent is installed.** It is the only entry `ai-flow/agents.yml` ships. Offer
-    no agent choice the pipeline cannot actually run; document how to add another CLI (its binary in
-    the toolchain step + its name in the agent options) for repositories that added one via
-    `ai-flow/docs/prompts/PROMT_TOOL.md`.
+11. **Both bundled executors work.** The agent choice includes `claude` and `codex`, both
+    binaries are installed, and the selected executor gets its own credential. Other CLIs need
+    their own verified installation and authorization before appearing as a choice.
 12. **Never interpolate a user-supplied parameter into a shell command.** Pass it through the
     environment and quote it, so a crafted parameter cannot inject shell code.
 13. **MCP provisioning.** `.mcp.json` registers Serena (via `uvx`) and codebase-memory-mcp (the code
@@ -130,11 +132,10 @@ have this limitation).
    repository already has one, **merge** into it — do not overwrite a user's existing pipeline.
 2. **A header comment** in that file covering: what it does, the root-directory requirement, the
    `--bare` prohibition, and how to obtain and store the token.
-3. **`ai-flow/init.py`** — add the new file to `MANIFEST` so the installer deploys it.
-4. **`README.md`** — a subsection alongside "Запуск задач в GitHub Actions" with: how to get the
-   token, where to put the secret, how to trigger a run, the parameter table, and the target's own
-   pitfalls. Match the README's language and tone.
-5. **`CLAUDE.md`** — extend the CI line in "Workflow" to name the new pipeline file.
+3. **`README.md`** — a subsection alongside "Запуск задач ai-flow в GitHub Actions" with: how to get
+   the token, where to put the secret, how to trigger a run, the parameter table, and the target's own
+   pitfalls. Match the README's language and tone (Russian).
+4. **`AGENTS.md`** — extend the CI line in "Tasks" to name the new pipeline file.
 
 ## Self-check before reporting done
 
@@ -148,7 +149,9 @@ have this limitation).
 4. Every step that consumes a parameter reads it from the environment, quoted — grep the file to
    confirm no parameter is interpolated into a command string.
 5. `run_tasks.py` is unmodified — `git diff` it to be sure.
-6. Each of the 13 invariants is either implemented or listed as a gap in the report.
+6. `dotnet build` + `dotnet test` are reachable in the target runner — a pipeline whose agent cannot
+   build the solution produces tasks that can never pass their quality gate.
+7. Each of the 13 invariants is either implemented or listed as a gap in the report.
 
 ## Final report
 

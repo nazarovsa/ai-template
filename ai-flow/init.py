@@ -2,16 +2,10 @@
 """
 ai-flow installer.
 
-Deploys the flow into a new or existing repository and configures the MCP servers
-(Serena + codebase-memory-mcp code graph) for Claude Code.
-
-Claude Code is the only tool this installer configures. To run the flow under a different
-agentic CLI (Codex, Cursor, Gemini, zcode, …), install it here first and then hand that tool
-`ai-flow/docs/prompts/PROMT_TOOL.md` — it adapts the subagents, skills, hooks, MCP wiring and
-the orchestrator command to that tool's own mechanisms.
-
-Layout: everything except the root-anchored files lives under `ai-flow/`. The root keeps only
-CLAUDE.md, AGENTS.md, .claude/ and .serena/ (tools auto-discover these there).
+Deploys the flow into a new or existing repository for Claude Code and Codex.
+AGENTS.md owns the rules; CLAUDE.md imports it. Existing client settings are merged,
+not replaced. Other CLIs can adapt the flow with PROMT_TOOL.md.
+Requires Python 3.11 or newer (stdlib tomllib).
 
 Usage:
     python ai-flow/init.py init [--target DIR] [--lang LANG] [--comm-lang LANG] [--force] [--no-serena]
@@ -22,6 +16,8 @@ import argparse
 import json
 import shutil
 import sys
+import re
+import tomllib
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -31,7 +27,8 @@ FLOW_DIR = Path(__file__).resolve().parent
 SOURCE_ROOT = FLOW_DIR.parent
 
 SERENA_REPO = "git+https://github.com/oraios/serena"
-HOOK_COMMAND = "python ai-flow/hooks/check_memory_sync.py"
+HOOK_COMMANDS = [f"python ai-flow/hooks/{name}.py" for name in
+                 ("check_memory_sync", "check_task_archive", "check_docs_sync")]
 # MCP servers declared in the committed .mcp.json — Claude Code must trust them non-interactively
 # (under --dangerously-skip-permissions) via .claude/settings.json's enabledMcpjsonServers.
 MCPJSON_SERVERS = ["serena", "codebase-memory-mcp"]
@@ -39,42 +36,21 @@ GRAPH_BIN = "codebase-memory-mcp"
 
 # Template files copied on `init` (relative to the repo root).
 MANIFEST = [
-    "README.md",
-    "CLAUDE.md",
-    "AGENTS.md",
-    ".gitignore",
-    ".mcp.json",
-    "ai-flow/run_tasks.py",
-    "ai-flow/init.py",
-    "ai-flow/agents.yml",
-    "ai-flow/docs/prompts/PROMT_PRD.md",
-    "ai-flow/docs/prompts/PROMT_SPEC.md",
-    "ai-flow/docs/prompts/PROMT_TASKS.md",
-    "ai-flow/docs/prompts/PROMT_AGENT.md",
-    "ai-flow/docs/prompts/PROMT_VERIFY.md",
-    "ai-flow/docs/prompts/PROMT_SERENA.md",
-    "ai-flow/docs/prompts/PROMT_CI.md",
-    "ai-flow/docs/prompts/PROMT_TOOL.md",
-    "ai-flow/docs/specs/README.md",
-    "ai-flow/docs/tasks/README.md",
-    "ai-flow/docs/CHANGELOG.md",
-    "ai-flow/hooks/check_memory_sync.py",
-    "ai-flow/hooks/hooks.config.json",
-    "ai-flow/tests/test_parse_deps.py",
-    "ai-flow/tests/test_parallel_execution.py",
-    ".claude/agents/prd-author.md",
-    ".claude/agents/task-author.md",
-    ".claude/agents/doc-keeper.md",
-    ".claude/agents/task-runner.md",
-    ".claude/skills/new-prd/SKILL.md",
-    ".claude/skills/new-task/SKILL.md",
-    ".claude/skills/run-tasks/SKILL.md",
-    ".claude/skills/sync-docs/SKILL.md",
-    ".serena/project.yml",
-    ".serena/memories/suggested-commands.md",
-    ".serena/memories/task-completion.md",
-    ".github/workflows/ai-flow-tasks.yml",
+    "README.md", "AGENTS.md", "CLAUDE.md", ".gitignore", ".mcp.json",
+    "ai-flow/init.py", "ai-flow/run_tasks.py", "ai-flow/scoped_build.py", "ai-flow/timing.py",
+    "ai-flow/run_feature_with_fallback.py", "ai-flow/agents.yml",
+    "ai-flow/docs/specs/README.md", "ai-flow/docs/tasks/README.md", "ai-flow/docs/CHANGELOG.md",
+    ".serena/project.yml", ".serena/memories/suggested-commands.md",
+    ".serena/memories/task-completion.md", ".github/workflows/ai-flow-tasks.yml",
 ]
+# Install the complete maintained flow, including both clients and normative core templates.
+for pattern in ("ai-flow/docs/prompts/*.md", "ai-flow/docs/core_templates/*.md",
+                "ai-flow/hooks/*.py", "ai-flow/hooks/*.json", "ai-flow/tests/test_*.py",
+                ".claude/agents/*.md", ".claude/skills/*/SKILL.md",
+                ".codex/agents/*.toml", ".agents/skills/*/SKILL.md"):
+    MANIFEST.extend(sorted(p.relative_to(SOURCE_ROOT).as_posix()
+                           for p in SOURCE_ROOT.glob(pattern)))
+
 
 COMM_LANG = {
     "en": "English", "ru": "Russian", "de": "German", "fr": "French",
@@ -139,7 +115,7 @@ def apply_lang(target: Path, lang: str) -> None:
 def apply_comm_lang(target: Path, comm_lang: str) -> None:
     name = COMM_LANG.get(comm_lang.lower(), comm_lang.capitalize())
     _replace_line(
-        target / "CLAUDE.md",
+        target / "AGENTS.md",
         "Communication language:",
         f"**Communication language: {name}.** <!-- set by ai-flow/init.py --comm-lang -->",
     )
@@ -160,44 +136,63 @@ def merge_gitignore(target: Path) -> None:
     info("updated .gitignore")
 
 
-def merge_settings(target: Path) -> None:
-    """Merge the SessionStart memory-sync hook AND the enabledMcpjsonServers trust list into
-    <target>/.claude/settings.json. Without the latter the .mcp.json servers never start under
-    `--dangerously-skip-permissions`."""
-    settings = target / ".claude" / "settings.json"
-    settings.parent.mkdir(parents=True, exist_ok=True)
-    data = {}
-    if settings.exists():
-        try:
-            data = json.loads(settings.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            info("existing .claude/settings.json is not valid JSON — add the hook + enabledMcpjsonServers manually")
-            return
-    changed = False
-
-    # Trust the committed .mcp.json servers (Serena + code graph) — union, preserving order.
-    trusted = data.setdefault("enabledMcpjsonServers", [])
-    for name in MCPJSON_SERVERS:
-        if name not in trusted:
-            trusted.append(name)
-            changed = True
-
-    # Register the SessionStart memory-sync hook (idempotent).
+def _merge_hooks(data: dict) -> bool:
     session = data.setdefault("hooks", {}).setdefault("SessionStart", [])
-    already = any(
-        h.get("command") == HOOK_COMMAND
-        for group in session if isinstance(group, dict)
-        for h in group.get("hooks", []) if isinstance(h, dict)
-    )
-    if not already:
-        session.append({"hooks": [{"type": "command", "command": HOOK_COMMAND}]})
-        changed = True
+    existing = {hook.get("command") for group in session if isinstance(group, dict)
+                for hook in group.get("hooks", []) if isinstance(hook, dict)}
+    missing = [{"type": "command", "command": command}
+               for command in HOOK_COMMANDS if command not in existing]
+    if missing:
+        session.append({"hooks": missing})
+    return bool(missing)
 
-    if not changed:
-        info("SessionStart hook + enabledMcpjsonServers already present in .claude/settings.json")
-        return
-    settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    info("merged SessionStart hook + enabledMcpjsonServers into .claude/settings.json")
+
+def merge_settings(target: Path) -> None:
+    """Preserve client settings and custom hooks; register all three checks idempotently."""
+    for client, filename in ((".claude", "settings.json"), (".codex", "hooks.json")):
+        path = target / client / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        changed = _merge_hooks(data)
+        if client == ".claude":
+            trusted = data.setdefault("enabledMcpjsonServers", [])
+            for name in MCPJSON_SERVERS:
+                if name not in trusted:
+                    trusted.append(name)
+                    changed = True
+        if changed:
+            path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            info(f"merged hooks/settings: {client}/{filename}")
+    merge_codex_config(target)
+
+
+def merge_codex_config(target: Path) -> None:
+    """Add missing bundled MCP/role keys without changing user-defined values or comments."""
+    path = target / ".codex" / "config.toml"
+    template = (SOURCE_ROOT / ".codex" / "config.toml").read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    current = tomllib.loads(text)  # fail before writing malformed existing config
+    wanted = tomllib.loads(template)
+    for category in ("mcp_servers", "agents"):
+        for name, values in wanted.get(category, {}).items():
+            present = current.get(category, {}).get(name, {})
+            missing = {key: value for key, value in values.items() if key not in present}
+            if not missing:
+                continue
+            section = f"{category}.{name}"
+            content = "".join(f"{key} = {json.dumps(value)}\n" for key, value in missing.items())
+            match = re.search(r"^\[" + re.escape(section) + r"\][^\n]*\n", text, re.M)
+            if match:
+                following = re.search(r"^\[", text[match.end():], re.M)
+                end = match.end() + following.start() if following else len(text)
+                text = text[:end].rstrip() + "\n" + content + "\n" + text[end:]
+            else:
+                text = text.rstrip() + f"\n\n[{section}]\n" + content
+    tomllib.loads(text)  # validate the merged result before touching the file
+    if not path.exists() or text != path.read_text(encoding="utf-8"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text.lstrip(), encoding="utf-8")
+        info("merged .codex/config.toml")
 
 
 # ---------------------------------------------------------------------------
@@ -222,8 +217,8 @@ def setup_mcp(target: Path) -> None:
              "Actions') so the code graph is available.")
     info("Claude Code trusts both servers via .claude/settings.json → enabledMcpjsonServers "
          "(merged by init).")
-    info("Another tool than Claude Code? It will not read .mcp.json — hand it "
-         "ai-flow/docs/prompts/PROMT_TOOL.md to wire the servers its own way.")
+    info("Codex reads the same servers from .codex/config.toml. Trust the project in Codex. "
+         "Other CLIs can adapt the flow with PROMT_TOOL.md.")
     info("Next: run ai-flow/docs/prompts/PROMT_SERENA.md (or the /sync-docs skill) to populate memory.")
 
 
@@ -234,7 +229,7 @@ def setup_mcp(target: Path) -> None:
 def cmd_init(args) -> None:
     target = Path(args.target).resolve()
     target.mkdir(parents=True, exist_ok=True)
-    print(f"Deploying ai-flow into: {target}  (tool: Claude Code)")
+    print(f"Deploying ai-flow into: {target}  (tools: Claude Code + Codex)")
 
     copied, skipped = copy_manifest(target, force=args.force)
     info(f"files: {copied} copied, {skipped} skipped")
@@ -249,7 +244,7 @@ def cmd_init(args) -> None:
     print("  1) Verify .serena/project.yml language and ai-flow/agents.yml agent flags.")
     print("  2) Populate memory: run ai-flow/docs/prompts/PROMT_SERENA.md (or /sync-docs).")
     print("  3) Author tasks (/new-task) and run:  python ai-flow/run_tasks.py")
-    print("  Not using Claude Code? Open your own agentic CLI here and give it")
+    print("  For a CLI other than Claude Code or Codex, give it")
     print("  ai-flow/docs/prompts/PROMT_TOOL.md to adapt the flow to that tool.")
 
 
@@ -258,7 +253,7 @@ def cmd_setup_mcp(args) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="ai-flow installer (Claude Code).")
+    p = argparse.ArgumentParser(description="ai-flow installer (Claude Code + Codex, Python 3.11+).")
     sub = p.add_subparsers(dest="command", required=True)
 
     pi = sub.add_parser("init", help="deploy the flow into a new or existing repo")
@@ -270,7 +265,7 @@ def main() -> None:
     pi.set_defaults(func=cmd_init)
 
     ps = sub.add_parser("setup-mcp", aliases=["setup-serena"],
-                        help="verify the MCP servers (Serena + code graph) for Claude Code")
+                        help="verify the MCP servers (Serena + code graph) for Claude Code and Codex")
     ps.add_argument("--target", default=".")
     ps.set_defaults(func=cmd_setup_mcp)
 

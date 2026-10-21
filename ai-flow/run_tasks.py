@@ -20,7 +20,7 @@ Pending tasks run in filename order (timestamp prefix => chronological); explici
 `Depends on:` lines gate ordering. `README.md` (the DesignReview) and `NOTES.md` (the
 feature notes) inside a feature folder are not tasks.
 
-Parallel batches (`parallel` in agents.yml, `--max-parallel`) — opt-in per task: ready tasks of ONE
+Parallel batches (`parallel` in agents.yml, `--max-parallel`) — declared safe peers of ONE
 feature that name each other in `Parallel with:` (mutually and completely) run as one atomic batch.
 Each worker runs in its own detached git worktree from the same base commit and does not touch shared
 docs (rules file, changelog, specs, memories, task Markdown incl. NOTES.md); the successful worker
@@ -30,36 +30,46 @@ failure leaves the main worktree untouched. Parallel mode requires git auto-comm
 worktree; `--task` runs are always sequential.
 
 Unit of work (`unit_of_work` in agents.yml; legacy name `test_gate`) — the green-tests gate and the
-documentation both apply to the unit of work that was requested:
+documentation both apply to the requested scope:
     feature (default) — a feature run (no --task) tells each task agent to write its tests (TDD) and
-        make the solution compile, but NOT to run the tests, and to record what it built only in the
+        compile changed projects/modules, but NOT run the tests, and record what it built only in the
         feature notes (<feature>/NOTES.md, fed to every later task). Once a feature has no pending
         tasks, a verification pass (PROMT_VERIFY.md) builds the solution, runs the whole test suite,
-        fixes failures, then records the feature's docs (changelog, spec, as-built, memories) from
-        the notes; only a green pass archives the feature. A feature whose tasks are all in done/
+        fixes failures, then records the code-bound docs (changelog, domain-rules memory, bot
+        command READMEs) from the notes; only a green pass archives the feature. A feature whose tasks are all in done/
         but which is not archived yet is unverified, and is verified first on the next run. A --task
-        run is a single-task unit: that task runs its tests and updates the docs itself.
-    task — every task builds, runs the tests and updates the docs; features are archived right after
-        their last task.
+        run is a single-task unit: that task runs its tests and writes the code-bound docs itself.
+    milestone (--milestone Mx) — linked features run in roadmap order; a single final verification
+        pass builds/tests all code, then writes code-bound docs. Production exit criteria remain separate.
+    task — every task builds, runs the tests and writes the code-bound docs; features are archived
+        right after their last task.
 
-Prompt size: an agent with `loads_claude_md: true` (a CLI that auto-loads the project rules file,
-`context.rules_file`, default CLAUDE.md) does not get it embedded again, and only the last
+Documentation split: specs (target/as-built), service Design Reviews and the other patterns/*
+memories are NOT written by this flow. They are written by a manual doc sync (/sync-docs ->
+doc-keeper) over the commits after ai-flow/docs/DOCS_SYNCED_AT, which the sync then advances.
+
+Prompt size: an agent with `loads_rules: true` (a CLI that auto-loads the project rules file,
+`context.rules_file`, default AGENTS.md) does not get it embedded again, and only the last
 `context.changelog_entries` changelog entries are sent.
 
-Agents are configured in `ai-flow/agents.yml`; the template ships `claude` only (another
-agentic CLI adds its own entry — see ai-flow/docs/prompts/PROMT_TOOL.md). The prompt is
-piped via stdin, unless the agent command contains the `{prompt_file}` placeholder — then
-the prompt is written to a temp file whose path is substituted into the command (paths with
-spaces must be quoted in the command template itself). The completion marker (default
-<promise>COMPLETE</promise>) and per-task timeout come from the config.
+Agents are configured in `ai-flow/agents.yml` (this repo ships `claude` and `codex`; onboard another
+agentic CLI with ai-flow/docs/prompts/PROMT_TOOL.md). The prompt is piped via stdin, unless the agent
+command contains the `{prompt_file}` placeholder — then the prompt is written to a temp file whose
+path is substituted into the command (paths with spaces must be quoted in the command template
+itself). The completion marker (default <promise>COMPLETE</promise>) and per-task timeout come from
+the config.
 
 Usage:
     python ai-flow/run_tasks.py                      # default agent from agents.yml
-    python ai-flow/run_tasks.py --agent claude --model sonnet   # override agent / model
+    python ai-flow/run_tasks.py --agent codex --model gpt-5.6-sol   # override agent / model
     python ai-flow/run_tasks.py --feature user-login # only tasks in matching feature folders
+    python ai-flow/run_tasks.py --milestone M4      # linked features then one verification/docs pass
+    python ai-flow/run_tasks.py --milestone M4 --allow-manual-gate <feature-folder>
     python ai-flow/run_tasks.py --task add-login     # only tasks whose name matches
     python ai-flow/run_tasks.py --max-parallel 4     # explicit parallel batches, up to 4 workers
     python ai-flow/run_tasks.py --dry-run            # show the plan without executing
+    python ai-flow/run_tasks.py --allow-dirty        # run with a dirty tree (it commits `git add -A`)
+    python ai-flow/run_tasks.py --archive-completed  # sweep fully done+verified features into done/
     python ai-flow/run_tasks.py --config path.yml    # custom config
 """
 
@@ -69,11 +79,17 @@ import os
 import re
 import shutil
 import subprocess
+import signal
 import sys
 import tempfile
+import threading
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from timing import RunTiming, ascii_chart
 
 # Ensure UTF-8 output
 if hasattr(sys.stdout, "reconfigure"):
@@ -90,7 +106,7 @@ except ImportError:
 FLOW_DIR = Path(__file__).resolve().parent
 REPO_ROOT = FLOW_DIR.parent
 DEFAULT_CONFIG = FLOW_DIR / "agents.yml"
-DEFAULT_RULES_FILE = "CLAUDE.md"  # the project rules file (override: context.rules_file)
+DEFAULT_RULES_FILE = "AGENTS.md"  # the project rules file (override: context.rules_file)
 
 COMMIT_MAX_LEN = 155  # commit message limit (see the rules file)
 
@@ -144,6 +160,40 @@ class Task:
 DONE_DIR = "done"  # both the per-feature done/ subfolder and the global done/ catalog
 NOTES_FILE = "NOTES.md"  # feature notes: each task appends what it built, later tasks read it
 NON_TASK_STEMS = {"readme", "notes"}  # feature-folder files that are not tasks
+
+
+def milestone_features(tasks_dir: Path, milestone: str) -> list[str]:
+    """Read the ordered, linked feature list from a milestone's Features line."""
+    roadmap = tasks_dir / "MILESTONES.md"
+    content = roadmap.read_text(encoding="utf-8") if roadmap.exists() else ""
+    match = re.search(rf"^##\s+{re.escape(milestone)}\b[^\n]*\n(.*?)(?=^##\s+M\d+\b|\Z)",
+                      content, re.MULTILINE | re.DOTALL | re.IGNORECASE)
+    if not match:
+        raise ValueError(f"milestone {milestone} was not found in {roadmap}")
+    features_line = next((line for line in match.group(1).splitlines()
+                          if re.match(r"^- Features(?:\s|:|\()", line)), "")
+    features = [Path(link).parent.name for link in
+                re.findall(r"\]\(([^)]+/README\.md)\)", features_line)]
+    if not features or len(features) != len(set(features)):
+        raise ValueError(f"milestone {milestone} needs a unique linked Features list")
+    missing = [name for name in features if not (tasks_dir / name).is_dir()
+               and not (tasks_dir / DONE_DIR / name).is_dir()]
+    if missing:
+        raise ValueError(f"milestone {milestone} has missing feature folders: {missing}")
+    return features
+
+
+def milestone_manual_gates(tasks_dir: Path, milestone: str) -> list[str]:
+    """Features that require a separate operator decision before their tasks run."""
+    content = (tasks_dir / "MILESTONES.md").read_text(encoding="utf-8")
+    match = re.search(rf"^##\s+{re.escape(milestone)}\b[^\n]*\n(.*?)(?=^##\s+M\d+\b|\Z)",
+                      content, re.MULTILINE | re.DOTALL | re.IGNORECASE)
+    if not match:
+        return []
+    line = next((line for line in match.group(1).splitlines()
+                 if line.startswith("- Manual gates:")), "")
+    return [Path(link).parent.name for link in
+            re.findall(r"\]\(([^)]+/README\.md)\)", line)]
 
 
 def _is_task_file(path: Path) -> bool:
@@ -288,7 +338,7 @@ def _resolve_parallel_ref(owner: Task, ref: str, pending: list[Task]) -> Task:
 
 
 def select_parallel_batch(ready: list[Task], pending: list[Task], max_workers: int) -> list[Task]:
-    """Return the next explicit parallel clique, or the first ready task.
+    """Prefer a declared independent parallel clique among ready tasks, else the first task.
 
     Parallelism is opt-in and symmetric: every pair in a batch must name each other. Declared peers
     must also be simultaneously ready, otherwise the dependency graph and the parallel declaration
@@ -296,9 +346,9 @@ def select_parallel_batch(ready: list[Task], pending: list[Task], max_workers: i
     """
     if not ready:
         return []
-    first = ready[0]
+    first = next((task for task in ready if task.parallel_with), ready[0]) if max_workers >= 2 else ready[0]
     if max_workers < 2 or not first.parallel_with:
-        return [first]
+        return [ready[0]]
 
     resolved = [_resolve_parallel_ref(first, ref, pending) for ref in first.parallel_with]
     peers = sorted({t.id: t for t in resolved}.values(), key=lambda t: t.id)
@@ -360,10 +410,32 @@ def _has_pending_tasks(feature_dir: Path) -> bool:
     return any(_is_task_file(p) for p in feature_dir.glob("*.md"))
 
 
+def _has_deferred_tasks(feature_dir: Path) -> bool:
+    """Task files parked in a subfolder other than `done/` — e.g. `after-prod/`.
+
+    Such a task is hidden from the runner on purpose (task discovery globs only the feature's top
+    level) because it must be run by hand at a certain moment. It is still UNFINISHED work, so the
+    feature must not be archived: inside `tasks/done/` nobody would ever look at it again.
+    """
+    for path in feature_dir.rglob("*.md"):
+        if path.parent == feature_dir or path.stem.lower() in NON_TASK_STEMS:
+            continue
+        # reports/ holds run charts; superseded/ keeps replaced tasks for history, not parked work.
+        if path.relative_to(feature_dir).parts[0] in {"reports", "superseded"}:
+            continue
+        if DONE_DIR not in path.relative_to(feature_dir).parts:
+            return True
+    return False
+
+
 def archive_feature_if_complete(tasks_dir: Path, feature: str) -> None:
     """Once every task of a feature is done, move the whole feature folder into done/."""
     feature_dir = tasks_dir / feature
     if not feature_dir.exists() or _has_pending_tasks(feature_dir):
+        return
+    if _has_deferred_tasks(feature_dir):
+        print(f"  [skip archive] {feature}/ has deferred tasks outside {DONE_DIR}/ "
+              f"(e.g. after-prod/) — still unfinished")
         return
     catalog = tasks_dir / DONE_DIR
     catalog.mkdir(exist_ok=True)
@@ -371,14 +443,93 @@ def archive_feature_if_complete(tasks_dir: Path, feature: str) -> None:
     print(f"  ==> feature complete: {feature}/ -> {DONE_DIR}/{feature}/")
 
 
+def archive_completed_features(tasks_dir: Path, *, feature_mode: bool) -> list[str]:
+    """Archive every feature whose tasks are all done — and, under `unit_of_work: feature`, verified.
+
+    The per-task/verification path already archives automatically; a task finished interactively
+    (PROMT_AGENT.md, not this runner) or a verification pass finished interactively (PROMT_VERIFY.md)
+    leaves the folder behind — this sweep is a command: `python ai-flow/run_tasks.py --archive-completed`.
+    """
+    unverified = set(unverified_features(tasks_dir)) if feature_mode else set()
+    archived: list[str] = []
+    for feature_dir in _feature_dirs(tasks_dir):
+        if _has_pending_tasks(feature_dir) or _has_deferred_tasks(feature_dir):
+            continue
+        if feature_dir.name in unverified:
+            continue  # feature mode: tests were deferred — the verification pass must go green first
+        done_dir = feature_dir / DONE_DIR
+        if not done_dir.exists() or not any(done_dir.glob("*.md")):
+            continue  # empty feature folder: nothing was ever finished here, leave it alone
+        archive_feature_if_complete(tasks_dir, feature_dir.name)
+        archived.append(feature_dir.name)
+    return archived
+
+
+VERIFIED_TASKS_PREFIX = "Verified tasks: "
+
+
+def verification_report_path(tasks_dir: Path, name: str) -> Path:
+    return tasks_dir.parent / "reports" / f"{name}-verification.md"
+
+
+def write_verification_report(tasks_dir: Path, name: str, ok: bool, chart: str,
+                              *, verified_tasks: list[str] | None = None) -> Path:
+    """`Verified tasks:` pins the done/ set the pass covered: a feature kept active by deferred tasks
+    (manual-gate/, after-prod/) is not re-verified until that set changes."""
+    report = verification_report_path(tasks_dir, name)
+    report.parent.mkdir(parents=True, exist_ok=True)
+    tasks_line = (f"{VERIFIED_TASKS_PREFIX}{', '.join(sorted(verified_tasks))}\n\n"
+                  if verified_tasks is not None else "")
+    report.write_text(f"# Verification report: {name}\n\n"
+                      f"Result: {'passed' if ok else 'failed'}\n\n{tasks_line}"
+                      "```text\n" + chart + "\n```\n", encoding="utf-8")
+    return report
+
+
+def _is_verified(tasks_dir: Path, feature: str) -> bool:
+    report = verification_report_path(tasks_dir, feature)
+    if not report.exists():
+        return False
+    lines = report.read_text(encoding="utf-8").splitlines()
+    if "Result: passed" not in lines:
+        return False
+    listed = next((line[len(VERIFIED_TASKS_PREFIX):] for line in lines
+                   if line.startswith(VERIFIED_TASKS_PREFIX)), None)
+    if listed is None:
+        return False
+    done = {path.stem for path in feature_done_tasks(tasks_dir, feature)}
+    return {stem.strip() for stem in listed.split(",") if stem.strip()} == done
+
+
 def unverified_features(tasks_dir: Path) -> list[str]:
-    """Active features whose tasks are all in done/ — they still await the verification pass."""
+    """Active features whose tasks are all in done/ and whose current done/ set has no passed
+    verification report — they still await the verification pass."""
     return [d.name for d in _feature_dirs(tasks_dir)
-            if not _has_pending_tasks(d) and any((d / DONE_DIR).glob("*.md"))]
+            if not _has_pending_tasks(d) and any((d / DONE_DIR).glob("*.md"))
+            and not _is_verified(tasks_dir, d.name)]
 
 
 def feature_done_tasks(tasks_dir: Path, feature: str) -> list[Path]:
     return sorted((tasks_dir / feature / DONE_DIR).glob("*.md"))
+
+
+def write_task_report(task: Task, timing: RunTiming, success: bool,
+                      tasks_dir: Path) -> Path:
+    """Append measured agent wall time; retries remain visible in the task report."""
+    report_dir = tasks_dir / task.feature / "reports"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    report = report_dir / f"{task.id}.md"
+    if not report.exists():
+        report.write_text(f"# Execution report: {task.id}\n\n", encoding="utf-8")
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    with report.open("a", encoding="utf-8") as stream:
+        stream.write(f"## Attempt — {stamp} — {'passed' if success else 'failed'}\n\n")
+        stream.write("Agent wall time. Phases are measured from exact `AI_FLOW_PHASE` output markers; "
+                     "unmarked time stays unclassified. Parallel batch integration is shared and "
+                     "excluded from this task total.\n\n```text\n")
+        stream.write(ascii_chart(timing.seconds))
+        stream.write("\n```\n\n")
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -396,7 +547,7 @@ def _rules_file(ctx: dict) -> str:
 def _load_rules(ctx: dict, repo_root: Path = REPO_ROOT) -> str:
     name = _rules_file(ctx)
     if not ctx.get("embed_rules", True):
-        # The agent CLI auto-loads the rules file (agents.yml `loads_claude_md`) — do not pay twice.
+        # The agent CLI auto-loads the rules file (agents.yml `loads_rules`) — do not pay twice.
         return (f"## Project Rules ({name})\n\n"
                 f"Your CLI has already loaded `{name}` — follow it; it is not repeated here.")
     content = _load_text(repo_root / name)
@@ -483,14 +634,23 @@ def _has_changes(repo_root: Path = REPO_ROOT) -> bool:
     return bool(r.stdout.strip())
 
 
+def _scope(feature: str) -> str:
+    """Commit scope from a feature folder: 202608262209_manual-traffic-source -> manual-traffic-source."""
+    return re.sub(r"^\d{8,14}_", "", feature)
+
+
 def commit_task(task: Task, git_cfg: dict, repo_root: Path = REPO_ROOT) -> bool:
     template = git_cfg.get("message_template", "feat: task #{id} - {title}")
-    return _commit(template.format(id=task.id, title=task.title), f"#{task.id}", git_cfg, repo_root)
+    msg = template.format(
+        id=task.id, title=task.title, feature=task.feature, scope=_scope(task.feature),
+    )
+    return _commit(msg, f"#{task.id}", git_cfg, repo_root)
 
 
 def commit_verification(feature: str, git_cfg: dict, repo_root: Path = REPO_ROOT) -> bool:
     template = git_cfg.get("verify_message_template", "test: feature #{feature} - tests green")
-    return _commit(template.format(feature=feature), f"feature {feature}", git_cfg, repo_root)
+    msg = template.format(feature=feature, scope=_scope(feature))
+    return _commit(msg, f"feature {feature}", git_cfg, repo_root)
 
 
 def _commit(message: str, label: str, git_cfg: dict, repo_root: Path = REPO_ROOT) -> bool:
@@ -554,6 +714,12 @@ def _shared_docs(ctx: dict) -> str:
             f"(task files, the DesignReview, `{NOTES_FILE}`)")
 
 
+# _has_completion_marker accepts the marker only as the final output line, so a report printed
+# after it fails an otherwise green run.
+MARKER_LAST_LINE = ("as the very last line of your output, after your report — nothing may follow it "
+                    "or the run counts as failed")
+
+
 def build_prompt(task: Task, ctx: dict, marker: str, *, deferred: bool,
                  repo_root: Path = REPO_ROOT, parallel_worker: bool = False,
                  integration: bool = False) -> str:
@@ -580,29 +746,31 @@ def build_prompt(task: Task, ctx: dict, marker: str, *, deferred: bool,
         if integration else
         f"- APPEND this task's entry to the feature notes `{notes_rel}`."
     )
-    specs_dir = ctx["specs_dir"]
 
     if deferred:
-        unit = ("feature — write this task's tests but do NOT run them, and record what you built only "
-                "in the feature notes; the feature verification pass runs the whole suite and writes "
-                "the docs after the feature's last task")
-        gate_reminder = """- BLOCKING: build the whole solution, test projects included (read_memory("build-and-verify")) — it
-  MUST compile. Write every Test Cases row as a real test (TDD) but do NOT run the test suite: the
-  feature verification pass runs it once the feature's last task is done. If it does not compile, the
-  task is NOT done — do NOT print the completion marker; report the failing command and its output."""
+        scope = ctx.get("defer_scope", "feature")
+        unit = (f"{scope} — write this task's tests but do NOT run them, and record what you built "
+                f"only in the feature notes; the {scope} verification pass runs the whole suite "
+                "and writes the docs after its last task")
+        gate_reminder = f"""- BLOCKING: run `python ai-flow/scoped_build.py` and fix failures. Write every
+  Test Cases row as a real test (TDD) but do NOT run the suite: the {scope} verification pass runs it
+  once after the final task. The task must leave its changed projects compiling; the complete solution
+  is built at the {scope} gate. If the scoped build fails, do NOT print the completion marker."""
         docs_reminder = f"""{notes_line}
-- Do NOT edit the changelog, the feature spec, IMPLEMENTED.md, memories or the {rules_name} table — the
-  verification pass records them once for the whole feature, from the notes."""
+- Do NOT edit the changelog, specs, service Design Reviews, memories or the {rules_name} table — the
+  verification pass writes the code-bound docs once for the {scope}; the rest is the manual doc sync."""
     else:
         unit = "task — build the solution, run its tests and update the docs before finishing this task"
-        gate_reminder = """- BLOCKING: build the whole project and run its tests (read_memory("build-and-verify")). The solution
-  MUST compile/build and pass tests. If it does not build, the task is NOT done — do NOT print the
+        gate_reminder = """- BLOCKING: run `python ai-flow/scoped_build.py` and run the affected tests.
+  In a standalone --task run also run the whole suite before declaring success. If it does not build,
+  the task is NOT done — do NOT print the
   completion marker; report the failing command and its output instead."""
         docs_reminder = f"""{notes_line}
-- Reusable patterns → document them as Serena memory (write_memory) + the {rules_name} table, NOT the changelog.
-- APPEND a factual changelog entry (what changed + files) to `{ctx["changelog_file"]}`.
-- Update the feature spec (living docs): ensure `{specs_dir}/{task.feature}/README.md` (target) exists
-  and record what you built in `{specs_dir}/{task.feature}/IMPLEMENTED.md` (as-built)."""
+- Code-bound docs only: APPEND a factual changelog entry (what changed + files) to
+  `{ctx["changelog_file"]}`; a changed business rule → `patterns/domain-rules`; a new or changed bot
+  command → its README section.
+- Do NOT write specs, IMPLEMENTED.md, service Design Reviews or other memories — the manual doc sync
+  (/sync-docs) does that from the feature notes."""
 
     parallel_note = ""
     if parallel_worker:
@@ -662,7 +830,7 @@ Remember:
 {gate_reminder}
 {docs_reminder}
 - DO NOT git commit — the orchestrator handles commits.
-- When done, print exactly: {marker}
+- When done, print exactly {marker} {MARKER_LAST_LINE}.
 """
 
 
@@ -677,7 +845,6 @@ def build_verify_prompt(feature: str, ctx: dict, marker: str) -> str:
     notes_block = _notes_block(ctx, feature,
                                empty="(No feature notes — reconstruct what was built from the task "
                                      "files and `git log`.)")
-    specs_dir = ctx["specs_dir"]
     task_list = "\n".join(
         f"- `{p.relative_to(REPO_ROOT).as_posix()}` — {_first_heading(_load_text(p)) or p.stem}"
         for p in feature_done_tasks(tasks_dir, feature)
@@ -710,25 +877,71 @@ Unit of work: feature — this is the verification pass that closes it
 ---
 
 Remember:
-- BLOCKING: build the whole solution and run the WHOLE test suite (read_memory("build-and-verify")).
+- BLOCKING: build the whole solution and run the WHOLE test suite —
+  use the project build/test commands in AGENTS.md and the task context (PROMT_VERIFY.md).
   Fix every failure and re-run until green. Never weaken, skip, or delete a test to get green.
 - Every Test Cases row of every task above must exist as a real test — write any that is missing.
-- Then record the feature's docs ONCE, from the notes and the final code: APPEND one changelog entry to
-  `{ctx["changelog_file"]}`; ensure `{specs_dir}/{feature}/README.md` (target) exists; write
-  `{specs_dir}/{feature}/IMPLEMENTED.md` (as-built); add the feature to the index in
-  `{specs_dir}/README.md`; record the patterns / domain rules the notes list as Serena memory + the
-  {rules_name} table.
+- Then write the code-bound docs ONCE, from the notes and the final code: APPEND one changelog entry to
+  `{ctx["changelog_file"]}`; a business rule the notes list → `patterns/domain-rules` (+ the
+  {rules_name} table); a new or changed bot command → its README section. Do NOT write specs,
+  IMPLEMENTED.md, service Design Reviews or other memories — that is the manual doc sync (/sync-docs).
 - DO NOT git commit and do NOT move task files — the orchestrator archives the feature and commits.
-- Print exactly {marker} ONLY when the build and the whole test suite are green and the docs are recorded.
+- Print exactly {marker} ONLY when the build and the whole test suite are green and the docs are recorded,
+  {MARKER_LAST_LINE}.
+"""
+
+
+def build_milestone_verify_prompt(milestone: str, features: list[str], ctx: dict,
+                                  marker: str) -> str:
+    tasks_dir = resolve(ctx["tasks_dir"])
+    sections = []
+    for feature in features:
+        files = feature_done_tasks(tasks_dir, feature)
+        if not files:
+            files = sorted((tasks_dir / DONE_DIR / feature / DONE_DIR).glob("*.md"))
+        notes = feature_notes(tasks_dir, feature)
+        if not notes:
+            notes = _load_text(tasks_dir / DONE_DIR / feature / NOTES_FILE)
+        sections.append(
+            f"## {feature}\n\nDesignReview:\n{feature_readme(tasks_dir, feature) or _load_text(tasks_dir / DONE_DIR / feature / 'README.md')}\n\n"
+            f"Task files:\n" + "\n".join(f"- `{display_rel(p, REPO_ROOT)}`" for p in files) +
+            f"\n\nFeature notes:\n{notes or '(read code and task files)'}"
+        )
+    return f"""{_load_text(resolve(ctx['verify_prompt']))}
+
+---
+
+{_load_rules(ctx)}
+
+{_load_specs_summary(resolve(ctx['specs_dir']))}
+
+{_load_memories(resolve(ctx['memories_dir']), inline=ctx.get('inline_memories', False))}
+
+Working directory: {REPO_ROOT}
+Unit of work: milestone {milestone}; member features in execution order: {', '.join(features)}.
+This is ONE verification pass for the entire milestone. Build the whole solution and run every
+relevant suite once after all member tasks. Fix failures and repeat until green. Only then write
+the code-bound docs once from the final code and notes: changelog, `patterns/domain-rules` for
+changed business rules, README sections of new or changed bot commands. Specs, IMPLEMENTED.md,
+service Design Reviews and other memories belong to the manual doc sync (/sync-docs).
+Review all Test Cases rows in all linked tasks. The roadmap's production exit criteria require
+separate real-world evidence: do not mark a milestone done merely because local tests pass.
+Do not move task folders or commit; the runner handles that. Print {marker} only after the local
+verification and documentation are complete, {MARKER_LAST_LINE}.
+
+{chr(10).join(sections)}
 """
 
 
 def run_agent(task: Task, agent: dict, model: str, marker: str, timeout: int,
               *, dry_run: bool, ctx: dict, deferred: bool, repo_root: Path = REPO_ROOT,
               parallel_worker: bool = False, integration: bool = False,
-              output_sink: list[str] | None = None) -> bool:
+              output_sink: list[str] | None = None,
+              timing: RunTiming | None = None) -> bool:
     unit = ("feature — tests and docs deferred to the verification pass" if deferred
             else "task — runs its tests and updates the docs")
+    if deferred:
+        unit = f"{ctx.get('defer_scope', 'feature')} — tests and docs deferred to the verification pass"
     if parallel_worker:
         unit += " (parallel worker)"
     elif integration:
@@ -740,23 +953,127 @@ def run_agent(task: Task, agent: dict, model: str, marker: str, timeout: int,
                              parallel_worker=parallel_worker, integration=integration),
         agent, model, marker, timeout, dry_run=dry_run, ctx=ctx, strict=False,
         repo_root=repo_root, output_sink=output_sink, ensure_changelog=not parallel_worker,
+        timing=timing,
     )
 
 
+def verification_agent(agent: dict) -> dict:
+    """The verification pass may use a cheaper command (e.g. lower reasoning) via `verify_command`."""
+    return {**agent, "command": agent.get("verify_command") or agent["command"]}
+
+
 def run_verification(feature: str, agent: dict, model: str, marker: str, timeout: int,
-                     *, dry_run: bool, ctx: dict) -> bool:
+                     *, dry_run: bool, ctx: dict, extra_env: dict[str, str] | None = None,
+                     timing: RunTiming | None = None) -> bool:
     # Strict: the pass IS the green-tests gate, so a missing marker is a failure even on exit 0.
     return _invoke(
         f"  ##  [{feature}] feature verification pass (build + whole test suite)",
         [],
         lambda: build_verify_prompt(feature, ctx, marker),
         agent, model, marker, timeout, dry_run=dry_run, ctx=ctx, strict=True,
+        extra_env=extra_env, timing=timing,
     )
+
+
+def run_milestone_verification(milestone: str, features: list[str], agent: dict,
+                               model: str, marker: str, timeout: int, *, dry_run: bool,
+                               ctx: dict, extra_env: dict[str, str] | None = None,
+                               timing: RunTiming | None = None) -> bool:
+    return _invoke(
+        f"  ##  [{milestone}] milestone verification pass (all member features)", [],
+        lambda: build_milestone_verify_prompt(milestone, features, ctx, marker),
+        agent, model, marker, timeout, dry_run=dry_run, ctx=ctx, strict=True,
+        extra_env=extra_env, timing=timing,
+    )
+
+
+class _AgentProcessTree:
+    """Every process the agent starts (a dev server, a watcher) belongs to one group that the runner
+    stops when the agent exits or times out. Otherwise a leftover child holding the output pipe keeps
+    the task open forever (hung run 2026-10-20, decision log D30). Windows: a kill-on-close Job Object
+    assigned while the shell is still suspended; POSIX: a new session killed by process group."""
+
+    _CREATE_SUSPENDED = 0x00000004
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+    def __init__(self):
+        self._job = None
+
+    def popen_kwargs(self) -> dict:
+        if os.name == "nt":
+            return {"creationflags": self._CREATE_SUSPENDED}
+        return {"start_new_session": True}
+
+    def attach(self, proc: subprocess.Popen) -> None:
+        if os.name != "nt":
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        class _BasicLimit(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class _ExtendedLimit(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", _BasicLimit), ("IoInfo", ctypes.c_uint64 * 6),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        try:
+            job = kernel32.CreateJobObjectW(None, None)
+            if job:
+                info = _ExtendedLimit()
+                info.BasicLimitInformation.LimitFlags = self._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                kernel32.SetInformationJobObject(job, self._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                                                 ctypes.byref(info), ctypes.sizeof(info))
+                if kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle))):
+                    self._job = job
+                else:
+                    kernel32.CloseHandle(job)
+                    print("  [warn] Could not put the agent into a Job Object; its children are not reaped")
+        finally:
+            # Resume even when the job failed: the agent must run either way.
+            ntdll.NtResumeProcess(wintypes.HANDLE(int(proc._handle)))
+
+    def stop(self, proc: subprocess.Popen) -> None:
+        if os.name == "nt":
+            if self._job is not None:
+                import ctypes
+                kernel32 = ctypes.WinDLL("kernel32")
+                kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                kernel32.TerminateJobObject(self._job, 1)
+                kernel32.CloseHandle(self._job)
+                self._job = None
+            elif proc.poll() is None:
+                proc.kill()
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def _has_completion_marker(output: str, marker: str) -> bool:
+    """Accept only a standalone final signal, not a prompt echoed by an agent CLI."""
+    lines = output.rstrip().splitlines()
+    return bool(lines) and lines[-1].strip() == marker
 
 
 def _invoke(header: str, details: list[str], make_prompt, agent: dict, model: str, marker: str,
             timeout: int, *, dry_run: bool, ctx: dict, strict: bool, repo_root: Path = REPO_ROOT,
-            output_sink: list[str] | None = None, ensure_changelog: bool = True) -> bool:
+            output_sink: list[str] | None = None, ensure_changelog: bool = True,
+            timing: RunTiming | None = None, extra_env: dict[str, str] | None = None) -> bool:
     command = agent["command"].replace("{model}", model)
     print(f"\n{'=' * 72}")
     print(header)
@@ -777,9 +1094,12 @@ def _invoke(header: str, details: list[str], make_prompt, agent: dict, model: st
     env = os.environ.copy()
     for k, v in (agent.get("env") or {}).items():
         env[k] = os.path.expandvars(str(v))
+    env.update(extra_env or {})
 
     tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False)
     proc = None
+    tree = _AgentProcessTree()
+    reader = None
     try:
         tmp.write(prompt)
         tmp.close()
@@ -793,43 +1113,55 @@ def _invoke(header: str, details: list[str], make_prompt, agent: dict, model: st
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             shell=True, text=True, encoding="utf-8", errors="replace",
-            cwd=repo_root, env=env,
+            cwd=repo_root, env=env, **tree.popen_kwargs(),
         )
+        tree.attach(proc)
         print("  ... agent started, streaming output...", flush=True)
 
         output_lines: list[str] = []
         assert proc.stdout is not None
-        for line in proc.stdout:
-            print(line, end="", flush=True)
-            output_lines.append(line)
 
+        def _stream() -> None:
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+                output_lines.append(line)
+                if timing is not None:
+                    timing.observe(line)
+
+        # The pipe reaches EOF only when every holder exits, so the task ends on the agent's own exit:
+        # wait for it, stop what it left running, then drain what it already wrote.
+        reader = threading.Thread(target=_stream, daemon=True)
+        reader.start()
         proc.wait(timeout=timeout)
+        tree.stop(proc)
+        reader.join(timeout=30)
         output = "".join(output_lines)
         if output_sink is not None:
             output_sink.append(output[-8000:])
 
-        if marker in output:
+        if proc.returncode == 0 and _has_completion_marker(output, marker):
             return True
-        if strict:
-            print(f"  [fail] No completion marker (exit code {proc.returncode}) — the gate is not green")
-            return False
-        if proc.returncode == 0:
-            print("  [!] No completion marker — treating exit 0 as success")
-            return True
-        print(f"  [fail] Exit code {proc.returncode}")
+        print(f"  [fail] No standalone completion marker with exit 0 "
+              f"(exit code {proc.returncode}) — the gate is not green")
         return False
 
     except subprocess.TimeoutExpired:
         if proc:
-            proc.kill()
+            tree.stop(proc)
         print(f"  [fail] Timed out after {timeout}s")
         return False
     except KeyboardInterrupt:
         if proc:
-            proc.kill()
+            tree.stop(proc)
         print("\n  [!] Interrupted by user")
         raise
     finally:
+        if proc:
+            tree.stop(proc)
+        if reader is not None:
+            reader.join(timeout=30)
+        if timing is not None:
+            timing.finish()
         if proc and proc.stdout:
             proc.stdout.close()
         os.unlink(tmp.name)
@@ -894,19 +1226,21 @@ def _integration_task(batch: list[Task], worker_reports: dict[str, str], *, defe
     ids = ", ".join(task.id for task in batch)
     notes_rel = _notes_rel(ctx, batch[0].feature)
     if deferred:
+        scope = ctx.get("defer_scope", "feature")
         docs_change = (
-            f"2. Do NOT write the changelog, the feature spec, IMPLEMENTED.md or memories — under the "
-            f"feature unit of work the feature verification pass records them once, from `{notes_rel}`."
+            f"2. Do NOT write the changelog, specs or memories — under the {scope} unit of work the "
+            f"final verification pass writes the code-bound docs once, from `{notes_rel}`."
         )
         gate_change = (
-            "4. Build the whole combined solution, test projects included — it MUST compile. Do NOT run "
-            "the test suite: the feature verification pass runs it after the feature's last task."
+            "4. Run `python ai-flow/scoped_build.py` on the combined changes. Do NOT run the test "
+            f"suite: the {scope} verification pass runs it at the end of the scope."
         )
-        gate_acceptance = "3. The combined solution builds/compiles (tests run in the verification pass)."
+        gate_acceptance = "3. Changed projects/modules compile (full build/tests run in the scope gate)."
     else:
         docs_change = (
-            f"2. Append a factual changelog entry for each completed task ({ids}), update the feature "
-            f"target/as-built specs and any required Serena memories + the {_rules_file(ctx)} table."
+            f"2. Append a factual changelog entry for each completed task ({ids}); a changed business "
+            f"rule → `patterns/domain-rules`; a new or changed bot command → its README section. "
+            f"Specs and other memories are left to the manual doc sync."
         )
         gate_change = ("4. Build the combined solution and run its tests; fix every failure in the "
                        "combined tree.")
@@ -989,11 +1323,14 @@ def run_parallel_batch(batch: list[Task], agent: dict, model: str, marker: str, 
             root = worker_roots[task.id]
             worker_task = _worktree_task(task, root)
             output: list[str] = []
+            timing = RunTiming()
             success = run_agent(
                 worker_task, agent, model, marker, timeout, dry_run=False, ctx=ctx,
                 deferred=deferred, repo_root=root, parallel_worker=True, output_sink=output,
+                timing=timing,
             )
             if not success:
+                print(f"  [timing] {task.id}\n{ascii_chart(timing.seconds)}")
                 return task.id, False, "", "".join(output)
             shared_changes = _parallel_worker_shared_changes(root, ctx)
             if shared_changes:
@@ -1001,6 +1338,7 @@ def run_parallel_batch(batch: list[Task], agent: dict, model: str, marker: str, 
                     f"  [fail] {task.id} changed integration-owned files: {shared_changes}"
                 )
                 return task.id, False, "", "".join(output)
+            write_task_report(worker_task, timing, True, resolve(ctx["tasks_dir"], root))
             mark_done(worker_task)
             if not commit_task(worker_task, git_cfg, root):
                 return task.id, False, "", "".join(output)
@@ -1093,12 +1431,21 @@ def main() -> None:
     parser.add_argument("--model", help="override the agent model")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="path to agents.yml")
     parser.add_argument("--feature", help="run only tasks in this feature folder (name or substring)")
+    parser.add_argument("--milestone", help="run linked features of MILESTONES.md, then verify/docs once")
+    parser.add_argument("--allow-manual-gate", metavar="FEATURE",
+                        help="execute one named manual-gate feature of a milestone, then pause again")
     parser.add_argument("--task", help="run only this task (stem or substring)")
     parser.add_argument(
         "--max-parallel", type=int,
         help="maximum workers for explicit parallel batches (0 or 1 disables parallel execution)",
     )
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--allow-dirty", action="store_true",
+                        help="run even though the working tree has uncommitted changes")
+    parser.add_argument("--archive-completed", action="store_true",
+                        help="move every fully completed (and, under unit_of_work: feature, verified) "
+                             "feature folder into done/ and exit (no agent is started; use after "
+                             "interactive task/verification runs)")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -1113,6 +1460,37 @@ def main() -> None:
         "inline_memories": False,
         **(cfg.get("context") or {}),
     }
+    tasks_dir = resolve(ctx["tasks_dir"])
+    if args.milestone and (args.feature or args.task or args.archive_completed):
+        parser.error("--milestone cannot be combined with --feature, --task or --archive-completed")
+    try:
+        milestone_names = milestone_features(tasks_dir, args.milestone) if args.milestone else []
+    except ValueError as exc:
+        parser.error(str(exc))
+    if milestone_names:
+        ctx["defer_scope"] = f"milestone {args.milestone}"
+    manual_gates = milestone_manual_gates(tasks_dir, args.milestone) if milestone_names else []
+    if args.allow_manual_gate:
+        if not milestone_names or args.allow_manual_gate not in manual_gates:
+            parser.error("--allow-manual-gate requires --milestone and an exact listed manual-gate feature")
+
+    unit_of_work = str(cfg.get("unit_of_work", cfg.get("test_gate", "feature"))).lower()
+    if unit_of_work not in ("feature", "task"):
+        print(f"ERROR: unit_of_work must be 'feature' or 'task', got '{unit_of_work}' in {args.config}")
+        sys.exit(1)
+    feature_mode = unit_of_work == "feature"
+
+    if args.archive_completed:
+        archived = archive_completed_features(tasks_dir, feature_mode=feature_mode)
+        if archived:
+            print(f"Archived {len(archived)} completed feature(s) into {DONE_DIR}/:")
+            for feature in archived:
+                print(f"  {feature}")
+            print("Review `git status` and commit the moves.")
+        else:
+            print("Nothing to archive: no feature is both fully done and verified.")
+        return
+
     marker = cfg.get("completion_marker", "<promise>COMPLETE</promise>")
     timeout = int(cfg.get("task_timeout", 1200))
     verify_timeout = int(cfg.get("verify_timeout", 2 * timeout))
@@ -1125,14 +1503,9 @@ def main() -> None:
     if not parallel_cfg.get("enabled", True) or args.task:
         max_parallel = 1
 
-    unit_of_work = str(cfg.get("unit_of_work", cfg.get("test_gate", "feature"))).lower()
-    if unit_of_work not in ("feature", "task"):
-        print(f"ERROR: unit_of_work must be 'feature' or 'task', got '{unit_of_work}' in {args.config}")
-        sys.exit(1)
-    feature_mode = unit_of_work == "feature"
     # Tests and docs follow the requested unit of work: a --task run is one task and does both itself;
     # any other run executes whole features, which get both once, in the verification pass.
-    deferred = feature_mode and not args.task
+    deferred = (feature_mode or bool(args.milestone)) and not args.task
 
     agents = cfg.get("agents") or {}
     agent_name = args.agent or cfg.get("default_agent")
@@ -1142,20 +1515,52 @@ def main() -> None:
         sys.exit(1)
     agent = agents[agent_name]
     model = args.model or agent.get("model", "")
-    ctx["embed_rules"] = not agent.get("loads_claude_md", False)
+    ctx["embed_rules"] = not agent.get("loads_rules", agent.get("loads_claude_md", False))
 
-    tasks_dir = resolve(ctx["tasks_dir"])
     if not pending_tasks(tasks_dir) and not completed_stems(tasks_dir):
         print(f"No tasks in {ctx['tasks_dir']}. Create a feature folder "
               f"YYYYMMddHHmm_FEATURE with task files (see ai-flow/docs/tasks/README.md).")
         sys.exit(1)
 
+    # The runner commits with `git add -A`. A dirty tree here would sweep another session's work
+    # (and any uncommitted secret in appsettings.json) into a task commit — see AGENTS.md / Git.
+    auto_commit = git_cfg.get("enabled", True) and git_cfg.get("auto_commit", True)
+    if (auto_commit and not args.dry_run and not args.allow_dirty
+            and _is_git_repo() and _has_changes()):
+        print("ERROR: the working tree has uncommitted changes and the runner commits "
+              "with `git add -A`. Commit or stash them first, or pass --allow-dirty "
+              "if you accept that they will land in the task commit.")
+        sys.exit(1)
+
     print(f"Agent: {agent_name}  |  model: {model or '(default)'}  |  unit of work: {unit_of_work}  |  "
           f"max parallel: {max_parallel}  |  root: {REPO_ROOT}")
+    if milestone_names:
+        print(f"Milestone {args.milestone}: {' -> '.join(milestone_names)}")
+
+    def verify_scope(name: str, features: list[str] | None = None) -> bool:
+        scope_started = time.perf_counter()
+        timing = RunTiming()
+        verifier = verification_agent(agent)
+        if features is None:
+            ok = run_verification(name, verifier, model, marker, verify_timeout,
+                                  dry_run=args.dry_run, ctx=ctx, timing=timing)
+        else:
+            ok = run_milestone_verification(name, features, verifier, model, marker,
+                                            verify_timeout, dry_run=args.dry_run,
+                                            ctx=ctx, timing=timing)
+        timing.seconds["runner"] = max(0.0, time.perf_counter() - scope_started
+                                       - sum(timing.seconds.values()))
+        if not args.dry_run and ok:
+            verified = ([path.stem for path in feature_done_tasks(tasks_dir, name)]
+                        if features is None else None)
+            write_verification_report(tasks_dir, name, ok, ascii_chart(timing.seconds),
+                                      verified_tasks=verified)
+        elif not args.dry_run:
+            print(f"  [timing] Failed verification attempt\n{ascii_chart(timing.seconds)}")
+        return ok
 
     def verify_and_archive(feature: str) -> bool:
-        ok = run_verification(feature, agent, model, marker, verify_timeout,
-                              dry_run=args.dry_run, ctx=ctx)
+        ok = verify_scope(feature)
         if ok and not args.dry_run:
             archive_feature_if_complete(tasks_dir, feature)
             if not commit_verification(feature, git_cfg):
@@ -1172,6 +1577,21 @@ def main() -> None:
 
         if args.feature:
             pending = [t for t in pending if args.feature.lower() in t.feature.lower()]
+        if milestone_names:
+            selected = set(milestone_names)
+            pending = [t for t in pending if t.feature in selected]
+            pending.sort(key=lambda t: (milestone_names.index(t.feature), t.id))
+            if pending and pending[0].feature in manual_gates:
+                gate = pending[0].feature
+                if gate != args.allow_manual_gate:
+                    print(f"\n[pause] {args.milestone} reached manual gate {gate}. Review its production "
+                          f"prerequisites; resume only with --allow-manual-gate {gate} after authorization.")
+                    break
+            elif args.allow_manual_gate and pending and milestone_names.index(pending[0].feature) > \
+                    milestone_names.index(args.allow_manual_gate):
+                print(f"\n[pause] Manual gate {args.allow_manual_gate} completed. Resume the milestone "
+                      "without the override for the next scope.")
+                break
         if args.task:
             target = args.task.lower()
             pending = [t for t in pending if target in t.id.lower()]
@@ -1180,7 +1600,7 @@ def main() -> None:
                 return
 
         # Feature mode: a feature whose tasks are all done is verified before any further work.
-        unverified = [] if (args.task or not feature_mode) else [
+        unverified = [] if (args.task or not feature_mode or milestone_names) else [
             f for f in unverified_features(tasks_dir)
             if not args.feature or args.feature.lower() in f.lower()
         ]
@@ -1199,10 +1619,27 @@ def main() -> None:
             continue
 
         if not pending:
+            if milestone_names:
+                active = [name for name in milestone_names if (tasks_dir / name).is_dir()
+                          and any((tasks_dir / name / DONE_DIR).glob("*.md"))]
+                if active:
+                    ok = verify_scope(args.milestone, milestone_names)
+                    if ok and not args.dry_run:
+                        for name in active:
+                            archive_feature_if_complete(tasks_dir, name)
+                        if not commit_verification(args.milestone, git_cfg):
+                            sys.exit(1)
+                    if not ok:
+                        print(f"  [fail] Milestone {args.milestone} remains active; retry the gate")
+                        sys.exit(1)
             print("\n[ok] All tasks completed!")
             break
 
         ready = [t for t in pending if all(_dep_satisfied(d, done) for d in t.deps)]
+        if milestone_names and pending:
+            # Keep roadmap order even if later features have tasks with no explicit cross-feature deps.
+            first_feature = pending[0].feature
+            ready = [task for task in ready if task.feature == first_feature]
         if not ready:
             print("\n[!] No tasks ready (unmet dependencies):")
             for t in pending:
@@ -1224,13 +1661,20 @@ def main() -> None:
             # The batch commits and archives itself atomically (see run_parallel_batch).
             success = run_parallel_batch(batch, agent, model, marker, timeout,
                                          dry_run=args.dry_run, ctx=ctx, git_cfg=git_cfg,
-                                         deferred=deferred, archive=not feature_mode)
+                                         deferred=deferred, archive=not deferred)
         else:
+            timing = RunTiming()
             success = run_agent(task, agent, model, marker, timeout,
-                                dry_run=args.dry_run, ctx=ctx, deferred=deferred)
+                                dry_run=args.dry_run, ctx=ctx, deferred=deferred,
+                                timing=timing)
+            if not args.dry_run and success:
+                report = write_task_report(task, timing, success, tasks_dir)
+                print(f"  [timing] {report.relative_to(REPO_ROOT)}")
+            elif not args.dry_run:
+                print(f"  [timing] Failed task attempt\n{ascii_chart(timing.seconds)}")
             if success and not args.dry_run:
                 mark_done(task)
-                if not feature_mode:
+                if not deferred:
                     archive_feature_if_complete(tasks_dir, task.feature)
                 if not commit_task(task, git_cfg):
                     sys.exit(1)

@@ -1,24 +1,27 @@
 ---
 name: run-tasks
 description: >
-  Run the automated task executor (ai-flow/run_tasks.py) for a feature — all of its pending tasks
-  sequentially, or just the next single task. Use when the user wants to execute/run a feature's tasks,
-  run the next task, or start the orchestrator.
+  Run ai-flow/run_tasks.py for a feature, linked milestone, or next task. Use when the user wants to
+  execute tasks, run the next task, or start the orchestrator.
 ---
 
 # run-tasks
 
 Route execution of the task runner to the `task-runner` subagent.
 
-1. Determine the scope from the user's request: a specific **feature** (folder under
-   `ai-flow/docs/tasks/`), and whether they want **all tasks sequentially** or just the **next task**.
-   If the feature is unclear, `ls ai-flow/docs/tasks/` and confirm.
-2. Delegate to the **task-runner** subagent (via the Agent/Task tool), passing the feature and the mode
-   (whole feature vs. next task) plus any `--agent` / `--model` / `--max-parallel` override the user
+1. Determine the scope: a **feature**, a **milestone** from `MILESTONES.md`, or the **next task**.
+   If the target is unclear, inspect `ai-flow/docs/tasks/` and the roadmap.
+2. Delegate to the **task-runner** subagent (using the current client's subagent mechanism), passing the feature and the mode
+   (whole feature, milestone, or next task) plus any `--agent` / `--model` / `--max-parallel` override the user
    requested.
-3. Report which tasks ran, what moved to `done/`, the feature verification pass outcome (the whole
-   test suite and the feature's docs happen once per feature, after its last task), whether the feature
-   was archived into `tasks/done/`, commits made, and anything that failed or is blocked.
+3. Report tasks, archive moves, verification, commits and blockers. Include each task's measured ASCII
+   time chart from its `reports/<task>.md`; include the feature/milestone verification chart.
+4. If a feature finished but its folder is still in the root of `tasks/` (it happens after interactive
+   runs), sweep it: `python ai-flow/run_tasks.py --archive-completed`.
 
 This skill is thin — all logic lives in the `task-runner` subagent. Do not invoke `run_tasks.py` inline
 here.
+
+The runner commits with `git add -A` and refuses to start on a dirty tree. Interactive execution
+(pointing Claude at one task file, committing in TDD order) stays the default for day-to-day work —
+`ai-flow/docs/prompts/PROMT_AGENT.md` covers both modes.

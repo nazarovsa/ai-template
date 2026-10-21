@@ -69,3 +69,10 @@ For each component:
 - Keep it implementation-ready but not an implementation: signatures + behavior, not full bodies.
 - The spec feeds `PROMT_TASKS.md`; make sure the Components and Acceptance criteria are decomposable
   into atomic tasks.
+- Do **not** restate project conventions here — they live in `AGENTS.md` and the `patterns/*` Serena
+  memories. Reference the relevant memory inline instead (`см. read_memory("patterns/quartz-job")`).
+- Broad specs (`NN-<area>.md`) describe an area; a per-feature spec lives in
+  `ai-flow/docs/specs/<YYYYMMddHHmm_FEATURE>/README.md` (target) with `IMPLEMENTED.md` (as-built)
+  beside it, and is maintained by the manual doc sync after implementation — not upfront by this prompt.
+- Spec prose follows the **communication language in AGENTS.md**; identifiers, paths, routes and section
+  keywords stay English.

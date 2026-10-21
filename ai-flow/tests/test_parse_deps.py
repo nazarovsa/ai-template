@@ -13,9 +13,11 @@ Run without dependencies beyond PyYAML: `python -m unittest discover -s ai-flow/
 """
 
 import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _RUN_TASKS = Path(__file__).resolve().parents[1] / "run_tasks.py"
 _spec = importlib.util.spec_from_file_location("run_tasks", _RUN_TASKS)
@@ -55,6 +57,35 @@ def _scaffold(root: Path, feature: str) -> Path:
     (root / "ai-flow" / "docs" / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
     (task_dir / "README.md").write_text("# Feature\n", encoding="utf-8")
     return task_dir
+
+
+class CompletionGateTests(unittest.TestCase):
+    def test_echoed_prompt_does_not_complete_a_task(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            agent_script = root / "fake_agent.py"
+            prompt = f"When done, print exactly:\n{MARKER}\nOnly after tests pass.\n"
+            agent = {"command": f'"{sys.executable}" fake_agent.py'}
+
+            for response, exit_code, expected in (
+                ("print(sys.stdin.read())", 0, False),
+                (f"print(sys.stdin.read()); print({MARKER!r})", 0, True),
+                (f"print({MARKER!r}); print('Verification blocked: 2 failed')", 0, False),
+                (f"print({MARKER!r}); print()", 0, True),
+                (f"print({MARKER!r})", 1, False),
+            ):
+                with self.subTest(response=response, exit_code=exit_code):
+                    agent_script.write_text(
+                        f"import sys\n{response}\nsys.exit({exit_code})\n", encoding="utf-8"
+                    )
+                    self.assertEqual(
+                        _run_tasks._invoke(
+                            "test gate", [], lambda: prompt, agent, "", MARKER, 10,
+                            dry_run=False, ctx={}, strict=True, repo_root=root,
+                            ensure_changelog=False,
+                        ),
+                        expected,
+                    )
 
 
 class FeatureBookkeepingTests(unittest.TestCase):
@@ -111,7 +142,8 @@ class PromptTests(unittest.TestCase):
             prompt = self.build(root, deferred=True)
 
             self.assertIn("Unit of work: feature", prompt)
-            self.assertIn("do NOT run the test suite", prompt)
+            self.assertIn("do NOT run the suite", prompt)
+            self.assertIn("python ai-flow/scoped_build.py", prompt)
             self.assertIn("Do NOT edit the changelog", prompt)
             self.assertIn("APPEND this task's entry to the feature notes", prompt)
 
@@ -122,8 +154,10 @@ class PromptTests(unittest.TestCase):
             prompt = self.build(root, deferred=False)
 
             self.assertIn("Unit of work: task", prompt)
-            self.assertIn("build the whole project and run its tests", prompt)
+            self.assertIn("run the affected tests", prompt)
+            self.assertIn("run the whole suite", prompt)
             self.assertIn("APPEND a factual changelog entry", prompt)
+            self.assertIn("Do NOT write specs, IMPLEMENTED.md, service Design Reviews", prompt)
 
     def test_rules_file_is_embedded_unless_the_cli_loads_it(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -156,13 +190,27 @@ class PromptTests(unittest.TestCase):
             self.assertIn("PER BATCHED TASK", prompt)
             self.assertNotIn("APPEND this task's entry to the feature notes", prompt)
 
+    def test_marker_is_demanded_as_the_last_line_after_the_report(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            _scaffold(root, "202601010000_feature")
+            prompts = {
+                "task": self.build(root, deferred=True),
+                "milestone": _run_tasks.build_milestone_verify_prompt("M1", [], _ctx(), MARKER),
+            }
+
+            for name, prompt in prompts.items():
+                with self.subTest(prompt=name):
+                    self.assertIn("very last line of your output", prompt)
+                    self.assertIn("after your report", prompt)
+
     def test_integration_task_follows_the_unit_of_work(self):
         task = self.task()
         feature_unit = _run_tasks._integration_task([task], {}, deferred=True, ctx=_ctx())
         task_unit = _run_tasks._integration_task([task], {}, deferred=False, ctx=_ctx())
 
         self.assertIn("Do NOT run the test suite", feature_unit.content)
-        self.assertIn("verification pass records them", feature_unit.content)
+        self.assertIn("verification pass writes the code-bound docs", feature_unit.content)
         self.assertIn("run its tests", task_unit.content)
         self.assertIn("changelog entry for each completed task", task_unit.content)
 
@@ -320,6 +368,156 @@ class ParallelBatchTests(unittest.TestCase):
         ]
         with self.assertRaisesRegex(ValueError, "needs 3 workers"):
             select_parallel_batch(tasks, tasks, 2)
+
+
+class ProjectPatchTests(unittest.TestCase):
+    """Project-specific patches on top of the template's run_tasks.py — see ai-flow/agents.yml's
+    `{scope}` commit placeholder, `--archive-completed` and the `after-prod/`-style deferred-task
+    convention (ai-flow/docs/tasks/README.md)."""
+
+    def test_scope_strips_the_timestamp_prefix(self):
+        self.assertEqual(_run_tasks._scope("202608262209_manual-traffic-source"), "manual-traffic-source")
+        self.assertEqual(_run_tasks._scope("20260826_short-ts"), "short-ts")
+
+    def test_commit_task_formats_scope_without_keyerror(self):
+        task = Task(id="202601010001_task", feature="202601010000_a-feature", title="Title",
+                    content="", deps=[], parallel_with=[])
+        git_cfg = {"message_template": "feat({scope}): {title}"}
+        messages = []
+
+        def record_message(message, *_):
+            messages.append(message)
+            return True
+
+        # Runner TEMP can be inside the worktree; message formatting must never invoke real Git.
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+                _run_tasks, "_commit", side_effect=record_message):
+            root = Path(temp_dir)
+            self.assertTrue(_run_tasks.commit_task(task, git_cfg, repo_root=root))
+        self.assertEqual(messages, ["feat(a-feature): Title"])
+
+    def test_has_deferred_tasks_detects_a_parked_task(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            feature = Path(temp_dir)
+            (feature / "after-prod").mkdir()
+            (feature / "after-prod" / "202601020000_later.md").write_text("# Later\n", encoding="utf-8")
+            self.assertTrue(_run_tasks._has_deferred_tasks(feature))
+
+    def test_has_deferred_tasks_ignores_done_and_top_level_files(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            feature = Path(temp_dir)
+            (feature / "done").mkdir()
+            (feature / "done" / "202601010001_a.md").write_text("# A\n", encoding="utf-8")
+            (feature / "README.md").write_text("# Feature\n", encoding="utf-8")
+            (feature / "NOTES.md").write_text("# Notes\n", encoding="utf-8")
+            self.assertFalse(_run_tasks._has_deferred_tasks(feature))
+
+    def test_has_deferred_tasks_ignores_superseded_tasks(self):
+        # A superseded task is kept for history, not parked work: it must not block archival.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            feature = Path(temp_dir) / "feature"
+            (feature / "superseded").mkdir(parents=True)
+            (feature / "superseded" / "202601010002_old.md").write_text("# Old\n", encoding="utf-8")
+            self.assertFalse(_run_tasks._has_deferred_tasks(feature))
+            self.assertEqual([], [t.id for t in _run_tasks.pending_tasks(feature.parent)
+                                  if t.id == "202601010002_old"])
+
+    def test_archive_completed_features_skips_unverified_under_feature_mode(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tasks_dir = Path(temp_dir)
+            unverified = tasks_dir / "202601010000_unverified"
+            (unverified / "done").mkdir(parents=True)
+            (unverified / "done" / "202601010001_a.md").write_text("# A\n", encoding="utf-8")
+
+            self.assertEqual(
+                _run_tasks.archive_completed_features(tasks_dir, feature_mode=True), []
+            )
+            self.assertTrue(unverified.exists())
+            self.assertFalse((tasks_dir / _run_tasks.DONE_DIR / unverified.name).exists())
+
+    def test_archive_completed_features_archives_under_task_mode(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tasks_dir = Path(temp_dir)
+            done_feature = tasks_dir / "202601010000_finished"
+            (done_feature / "done").mkdir(parents=True)
+            (done_feature / "done" / "202601010001_a.md").write_text("# A\n", encoding="utf-8")
+
+            archived = _run_tasks.archive_completed_features(tasks_dir, feature_mode=False)
+
+            self.assertEqual(archived, ["202601010000_finished"])
+            self.assertFalse(done_feature.exists())
+            self.assertTrue((tasks_dir / _run_tasks.DONE_DIR / "202601010000_finished").exists())
+
+    def test_archive_completed_features_skips_deferred_tasks(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tasks_dir = Path(temp_dir)
+            feature = tasks_dir / "202601010000_has-deferred"
+            (feature / "done").mkdir(parents=True)
+            (feature / "done" / "202601010001_a.md").write_text("# A\n", encoding="utf-8")
+            (feature / "after-prod").mkdir()
+            (feature / "after-prod" / "202601020000_later.md").write_text("# Later\n", encoding="utf-8")
+
+            self.assertEqual(
+                _run_tasks.archive_completed_features(tasks_dir, feature_mode=False), []
+            )
+            self.assertTrue(feature.exists())
+
+    def test_verified_feature_with_deferred_tasks_is_not_reverified(self):
+        # A feature parked behind manual-gate/ cannot be archived after its verification pass; the
+        # passed report must take it off the unverified list, or a --feature run re-verifies forever.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tasks_dir = Path(temp_dir) / "tasks"
+            feature = tasks_dir / "202601010000_gated"
+            (feature / "done").mkdir(parents=True)
+            (feature / "done" / "202601010001_a.md").write_text("# A\n", encoding="utf-8")
+            (feature / "manual-gate").mkdir()
+            (feature / "manual-gate" / "202601010002_enable.md").write_text("# Enable\n", encoding="utf-8")
+            self.assertEqual(_run_tasks.unverified_features(tasks_dir), [feature.name])
+
+            _run_tasks.write_verification_report(tasks_dir, feature.name, True, "chart",
+                                                 verified_tasks=["202601010001_a"])
+
+            self.assertEqual(_run_tasks.unverified_features(tasks_dir), [])
+            self.assertTrue(feature.exists())
+
+    def test_task_finished_after_verification_requires_a_new_pass(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tasks_dir = Path(temp_dir) / "tasks"
+            feature = tasks_dir / "202601010000_gated"
+            (feature / "done").mkdir(parents=True)
+            (feature / "done" / "202601010001_a.md").write_text("# A\n", encoding="utf-8")
+            _run_tasks.write_verification_report(tasks_dir, feature.name, True, "chart",
+                                                 verified_tasks=["202601010001_a"])
+
+            (feature / "done" / "202601010002_enable.md").write_text("# Enable\n", encoding="utf-8")
+
+            self.assertEqual(_run_tasks.unverified_features(tasks_dir), [feature.name])
+
+    def test_report_without_verified_task_list_does_not_count(self):
+        # Reports written before the task list existed prove nothing about the current done/ set.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tasks_dir = Path(temp_dir) / "tasks"
+            feature = tasks_dir / "202601010000_legacy"
+            (feature / "done").mkdir(parents=True)
+            (feature / "done" / "202601010001_a.md").write_text("# A\n", encoding="utf-8")
+            reports = tasks_dir.parent / "reports"
+            reports.mkdir()
+            (reports / f"{feature.name}-verification.md").write_text(
+                f"# Verification report: {feature.name}\n\nResult: passed\n", encoding="utf-8")
+
+            self.assertEqual(_run_tasks.unverified_features(tasks_dir), [feature.name])
+
+    def test_archive_completed_sweeps_a_verified_feature_once_its_deferred_task_is_done(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tasks_dir = Path(temp_dir) / "tasks"
+            feature = tasks_dir / "202601010000_gated"
+            (feature / "done").mkdir(parents=True)
+            (feature / "done" / "202601010001_a.md").write_text("# A\n", encoding="utf-8")
+            _run_tasks.write_verification_report(tasks_dir, feature.name, True, "chart",
+                                                 verified_tasks=["202601010001_a"])
+
+            self.assertEqual(_run_tasks.archive_completed_features(tasks_dir, feature_mode=True),
+                             [feature.name])
 
 
 if __name__ == "__main__":

@@ -22,5 +22,5 @@ Kick off product discovery and produce the project's PRD.
    step: `PROMT_SPEC.md` (detailed specs) or `/new-task` to decompose the first feature.
 
 Unlike `/new-task` and `/sync-docs`, this skill is not a pure router — the interview must run in the
-main conversation. Outside Claude Code, feed `ai-flow/docs/prompts/PROMT_PRD.md` to the agent directly
+main conversation. In a client without interactive subagents, feed `ai-flow/docs/prompts/PROMT_PRD.md` to the agent directly
 in its own interactive session — same result.

@@ -1,41 +1,26 @@
 # suggested-commands
 
 ## When to consult
-Whenever you need to run the flow: execute tasks, initialize/adapt the template, or set up Serena.
+Running, installing or adapting ai-flow.
 
 ## Commands
+- `python ai-flow/init.py init --target <DIR> --lang python --comm-lang en` — install both clients
+  (Python 3.11+); preserve existing files unless --force, merge client settings/hooks.
+- `python ai-flow/init.py setup-mcp` — check MCP dependencies for Claude Code and Codex.
+- `python ai-flow/run_tasks.py --feature <name>` — implement a feature with one final gate.
+- `python ai-flow/run_tasks.py --milestone M1` — linked features, one final gate; Manual gates pause
+  until explicitly authorized with --allow-manual-gate <exact-feature-folder>.
+- `python ai-flow/run_tasks.py --task <stem>` — one task including its tests/docs.
+- `python ai-flow/run_tasks.py --agent codex` / `--agent claude` — choose a bundled executor.
+- `python ai-flow/run_tasks.py --dry-run` — inspect the plan without agents or commits.
+- `python ai-flow/run_tasks.py --archive-completed` — sweep complete verified features.
+- `python ai-flow/run_tasks.py --max-parallel 4` — cap mutual Parallel with batches; 0/1 disables.
+- `python -m unittest discover -s ai-flow/tests` — local flow tests using fake agents.
+- Hooks: `python ai-flow/hooks/check_memory_sync.py`, `check_task_archive.py`, `check_docs_sync.py`.
+- Application build/test commands belong in AGENTS.md and task Context, not in this generic template.
 
-### Run tasks (orchestrator)
-- `python ai-flow/run_tasks.py` — run all ready tasks with the default agent (`ai-flow/agents.yml`).
-- `python ai-flow/run_tasks.py --model opus` — override the model; `--agent <name>` picks another
-  entry from `agents.yml` (the template ships `claude` only).
-- `python ai-flow/run_tasks.py --feature user-login` — only matching feature folders.
-- `python ai-flow/run_tasks.py --task add-login` — only tasks whose name matches (always sequential).
-- `python ai-flow/run_tasks.py --max-parallel 4` — explicit `Parallel with:` batches up to 4 workers;
-  `0`/`1` = sequential (default: `parallel.max_workers` in `agents.yml`).
-- `python ai-flow/run_tasks.py --dry-run` — show the plan without executing.
-- Requires: `pip install pyyaml`.
-- `python -m unittest discover -s ai-flow/tests` — the orchestrator's own tests (parser, parallel
-  batches, unit-of-work prompts).
-
-### Initialize (installer — Claude Code)
-- `python ai-flow/init.py init --lang python --comm-lang en` — deploy the flow here.
-- `python ai-flow/init.py init --target <DIR>` — deploy into another repo.
-- `python ai-flow/init.py setup-mcp` — verify MCP (Serena + code graph) (alias: setup-serena).
-
-### Another agentic CLI (not Claude Code)
-- Run `ai-flow/docs/prompts/PROMT_TOOL.md` from inside that CLI: it adapts the roles, entry points,
-  hook, MCP wiring and the `agents.yml` executor entry to that tool. The installer does not do this.
-
-### Hooks
-- `python ai-flow/hooks/check_memory_sync.py` — check CLAUDE.md table vs `.serena/memories` (runs as a
-  SessionStart hook via `.claude/settings.json`). Configure/disable in `ai-flow/hooks/hooks.config.json`.
-
-## Where things live
-- Planning prompts: `ai-flow/docs/prompts/` (PROMT_PRD, PROMT_SPEC, PROMT_TASKS, PROMT_AGENT,
-  PROMT_VERIFY, PROMT_SERENA, PROMT_CI, PROMT_TOOL).
-- Tasks by feature: `ai-flow/docs/tasks/<YYYYMMddHHmm_FEATURE>/` (task files + `NOTES.md` + `done/`;
-  `README.md` = DesignReview).
-- Specs & functionality: `ai-flow/docs/specs/` (root README overview + `<feature>/README.md` target + `IMPLEMENTED.md` as-built).
-- Changelog: `ai-flow/docs/CHANGELOG.md`.
-- Knowledge base: `.serena/memories/`. Rules: root `CLAUDE.md`.
+## Layout
+AGENTS.md owns the rules; CLAUDE.md imports it. Both clients share role/skill contents.
+Prompts: ai-flow/docs/prompts/. Tasks: ai-flow/docs/tasks/<feature>/ plus NOTES.md and done/.
+Specs: ai-flow/docs/specs/<feature>/README.md + IMPLEMENTED.md. Journal: ai-flow/docs/CHANGELOG.md.
+Project knowledge: .serena/memories/patterns/. Other CLIs: PROMT_TOOL.md. Manual doc sync: /sync-docs.

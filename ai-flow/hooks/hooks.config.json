@@ -4,6 +4,17 @@
     "mode": "warn",
     "check_dangling": true,
     "check_orphans": true,
-    "ignore_memories": ["suggested-commands", "task-completion"]
+    "ignore_memories": [
+      "suggested-commands",
+      "task-completion"
+    ]
+  },
+  "task_archive": {
+    "enabled": true,
+    "mode": "warn"
+  },
+  "docs_sync": {
+    "enabled": true,
+    "mode": "warn"
   }
 }
